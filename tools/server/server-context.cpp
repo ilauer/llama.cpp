@@ -276,6 +276,11 @@ struct server_slot {
 
     common_memory mem;
 
+    // KV diff-layer compaction stats (see /kv/edit)
+    uint64_t kv_n_edits         = 0; // number of KV edits applied to this slot
+    uint64_t kv_tokens_removed  = 0; // total KV cells removed by edits
+    uint64_t kv_tokens_summary  = 0; // total summary tokens written by edits
+
     // multimodal
     mtmd_context * mctx = nullptr;
     mtmd::batch_ptr mbatch = nullptr;
@@ -3377,6 +3382,157 @@ private:
                     res->n_erased = n_erased;
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_SLOT_KV_EDIT:
+                {
+                    const int id_slot = task.kv_edit.id_slot;
+                    server_slot * slot = get_slot_by_id(id_slot);
+                    if (slot == nullptr) {
+                        send_error(task, "Invalid slot ID", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    if (slot->is_processing()) {
+                        // if requested slot is unavailable, we defer this task for processing later
+                        SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", task.id);
+                        queue_tasks.defer(std::move(task));
+                        break;
+                    }
+                    if (slot->ctx_dft != nullptr) {
+                        send_error(task, "KV edits are not supported with a draft model", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+                    if (slot->prompt.tokens.has_mtmd) {
+                        send_error(task, "KV edits are not supported with multimodal prompts", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+                    // idle-slot saving moves the edited KV into the RAM prompt cache, whose restore
+                    // replays the original token list and would silently discard the edit
+                    if (params_base.cache_idle_slots) {
+                        send_error(task, "KV edits are not supported while --cache-idle-slots is enabled, restart the server with --no-cache-idle-slots", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+
+                    const llama_pos p0 = task.kv_edit.p0;
+                    const llama_pos p1 = task.kv_edit.p1;
+
+                    // the positions of the slot's cached prompt; for text-only prompts pos == token index
+                    const llama_pos pos_end = slot->prompt.tokens.pos_next();
+
+                    if (p0 < 0 || p1 <= p0 || p1 > pos_end) {
+                        send_error(task, string_format("Invalid KV edit range [%d, %d), the slot has %d positions", (int) p0, (int) p1, (int) pos_end), ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+
+                    const llama_tokens summary_tokens = common_tokenize(ctx_tgt, task.kv_edit.summary_text, false, true);
+
+                    // the summary must fit into the edited span; a span that does not exceed the summary
+                    // is not a compaction and would silently duplicate positions
+                    if (summary_tokens.size() > (size_t) (p1 - p0)) {
+                        send_error(task, string_format("The summary (%d tokens) does not fit into the edited span [%d, %d) (%d positions)",
+                            (int) summary_tokens.size(), (int) p0, (int) p1, (int) (p1 - p0)), ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+
+                    const int64_t t_start = ggml_time_us();
+
+                    // remove the KV cells of the edited span; positions of the suffix are left untouched
+                    slot->mem.seq_rm(slot->id, p0, p1);
+
+                    // context checkpoints that cover the edited range are now stale
+                    slot->prompt.checkpoints.clear();
+
+                    // mini-prefill: recompute the KV of the summary tokens and write them into the freed
+                    // cells at positions [p0, p0 + n). No logits are needed, so output is false everywhere.
+                    int ret = 0;
+                    if (!summary_tokens.empty()) {
+                        common_batch batch(ctx_tgt);
+                        for (size_t i = 0; i < summary_tokens.size(); ++i) {
+                            batch.add(summary_tokens[i], p0 + (llama_pos) i, slot->id, false);
+                        }
+
+                        const int32_t n_batch = llama_n_batch(ctx_tgt);
+                        for (int32_t off = 0; off < batch.size(); off += n_batch) {
+                            const int32_t n = std::min<int32_t>(n_batch, batch.size() - off);
+                            llama_batch_ext * sub = batch.get_sub_batch(off, n);
+                            // the summary positions restart at p0, which does not continue from the
+                            // last position stored in the KV cache; the allocator check must be skipped
+                            llama_batch_ext_set_skip_pos_continuity(sub, true);
+                            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, sub);
+                            if (ret != 0) {
+                                break;
+                            }
+                        }
+                    }
+
+                    slot->kv_n_edits        += 1;
+                    slot->kv_tokens_removed += (uint64_t) (p1 - p0);
+                    slot->kv_tokens_summary += summary_tokens.size();
+
+                    if (ret != 0) {
+                        // the span is already removed: the slot cannot be used until it is re-prefilled
+                        send_error(task, "KV edit failed: unable to write the summary KV, the slot must be re-prefilled", ERROR_TYPE_SERVER);
+                        break;
+                    }
+
+                    const double t_ms = (ggml_time_us() - t_start) / 1000.0;
+
+                    SRV_INF("slot %d: KV edit [%d, %d) -> %zu summary tokens in %.2f ms\n",
+                            id_slot, (int) p0, (int) p1, summary_tokens.size(), t_ms);
+
+                    // tail-inclusive edit: the post-edit view is fully contiguous (prefix + summary),
+                    // so update the slot's token list to the compacted view. subsequent requests must
+                    // then send the edited transcript instead of the original prompt.
+                    // mid-span edits keep the original token list: the surviving suffix keeps its
+                    // original positions, which the naive pos == token-index accounting cannot express.
+                    if (p1 == pos_end) {
+                        const llama_tokens & old_tokens = slot->prompt.tokens.get_tokens();
+                        llama_tokens compacted;
+                        compacted.reserve((size_t) p0 + summary_tokens.size());
+                        for (llama_pos i = 0; i < p0; ++i) {
+                            compacted.push_back(old_tokens[(size_t) i]);
+                        }
+                        for (const auto tok : summary_tokens) {
+                            compacted.push_back(tok);
+                        }
+                        slot->prompt.tokens = server_tokens(compacted, false);
+                    }
+
+                    auto res = std::make_unique<server_task_result_kv_edit>();
+                    res->id               = task.id;
+                    res->id_slot          = id_slot;
+                    res->p0               = p0;
+                    res->p1               = p1;
+                    res->n_summary_tokens = summary_tokens.size();
+                    res->t_ms             = t_ms;
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_KV_STATS:
+                {
+                    auto res = std::make_unique<server_task_result_kv_stats>();
+                    res->id = task.id;
+
+                    for (auto & slot : slots) {
+                        if (slot.prompt.tokens.empty() && slot.kv_n_edits == 0) {
+                            continue;
+                        }
+
+                        llama_memory_t mem = llama_get_memory(slot.ctx_tgt);
+
+                        json slot_stats = {
+                            { "id_slot",           slot.id                    },
+                            { "n_prompt_tokens",   slot.prompt.tokens.size()  },
+                            { "pos_min",           mem ? llama_memory_seq_pos_min(mem, slot.id) : -1 },
+                            { "pos_max",           mem ? llama_memory_seq_pos_max(mem, slot.id) : -1 },
+                            { "n_edits",           slot.kv_n_edits            },
+                            { "n_tokens_removed",  slot.kv_tokens_removed     },
+                            { "n_tokens_summary",  slot.kv_tokens_summary     },
+                            { "is_processing",     slot.is_processing()       },
+                        };
+
+                        res->stats.push_back(slot_stats);
+                    }
+
+                    queue_results.send(std::move(res));
+                } break;
             case SERVER_TASK_TYPE_GET_LORA:
                 {
                     // TODO @ngxson : make lora_adapters a dedicated member of server_context
@@ -5910,6 +6066,87 @@ void server_routes::init_routes() {
         }
 
         res->error(format_error_response("Invalid action", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    };
+
+    // KV diff-layer compaction: replace the KV cells of positions [p0, p1) with the KV of a summary,
+    // the transcript on the wire stays append-only, only the engine-side KV is edited
+    this->post_kv_edit = [this](const server_http_req & req) {
+        auto res = create_response();
+
+        json data;
+        try {
+            data = json::parse(req.body);
+        } catch (const std::exception &) {
+            res->error(format_error_response("Invalid JSON body", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        if (!data.contains("id_slot") || !data.at("id_slot").is_number_integer()) {
+            res->error(format_error_response("\"id_slot\" is required", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (!data.contains("p0") || !data.at("p0").is_number_integer() ||
+            !data.contains("p1") || !data.at("p1").is_number_integer()) {
+            res->error(format_error_response("\"p0\" and \"p1\" are required integers", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        if (!data.contains("summary") || !data.at("summary").is_string()) {
+            res->error(format_error_response("\"summary\" is required (string, tokenized by the server)", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_SLOT_KV_EDIT);
+            task.id = rd.get_new_id();
+            task.kv_edit.id_slot        = data.at("id_slot").get<int>();
+            task.kv_edit.p0             = data.at("p0").get<llama_pos>();
+            task.kv_edit.p1             = data.at("p1").get<llama_pos>();
+            task.kv_edit.summary_text   = data.at("summary");
+            rd.post_task(std::move(task));
+        }
+
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            // connection was closed
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+
+        GGML_ASSERT(dynamic_cast<server_task_result_kv_edit*>(result.get()) != nullptr);
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->get_kv_stats = [this](const server_http_req & req) {
+        auto res = create_response();
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_KV_STATS);
+            task.id = rd.get_new_id();
+            rd.post_task(std::move(task), true); // high-priority task
+        }
+
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            // connection was closed
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+
+        GGML_ASSERT(dynamic_cast<server_task_result_kv_stats*>(result.get()) != nullptr);
+        res->ok(result->to_json());
         return res;
     };
 

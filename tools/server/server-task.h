@@ -29,6 +29,8 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_SAVE,
     SERVER_TASK_TYPE_SLOT_RESTORE,
     SERVER_TASK_TYPE_SLOT_ERASE,
+    SERVER_TASK_TYPE_SLOT_KV_EDIT,
+    SERVER_TASK_TYPE_KV_STATS,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_TTS,
@@ -203,6 +205,18 @@ struct server_task {
         std::string filepath;
     };
     slot_action slot_action;
+
+    // used by SERVER_TASK_TYPE_SLOT_KV_EDIT
+    // replace the KV cells of positions [p0, p1) of the slot's sequence with the KV of summary_tokens,
+    // the summary tokens are written at positions p0, p0 + 1, ..., p0 + n - 1; positions beyond the
+    // summary keep their original KV (diff-layer compaction: no re-rotation, no position reassignment)
+    struct kv_edit {
+        int id_slot = -1;
+        llama_pos p0 = 0;
+        llama_pos p1 = 0;
+        std::string summary_text; // tokenized on the main loop thread
+    };
+    kv_edit kv_edit;
 
     // used by SERVER_TASK_TYPE_METRICS
     bool metrics_reset_bucket = false;
@@ -661,6 +675,22 @@ struct server_task_result_slot_save_load : server_task_result {
 
 struct server_task_result_slot_erase : server_task_result {
     size_t n_erased;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_kv_edit : server_task_result {
+    int id_slot = -1;
+    llama_pos p0 = 0;
+    llama_pos p1 = 0;
+    size_t n_summary_tokens = 0; // KV cells written at positions [p0, p0 + n)
+    double t_ms = 0.0;
+
+    virtual json to_json() override;
+};
+
+struct server_task_result_kv_stats : server_task_result {
+    json stats = json::array();
 
     virtual json to_json() override;
 };

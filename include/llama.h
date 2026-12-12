@@ -1105,6 +1105,15 @@ extern "C" {
                                                int32_t   idx,
                                        const llama_pos * pos);
 
+    // Allow batch positions that do not continue from the last position stored in the memory module
+    // (i.e. the KV cache). Used for in-place KV edits where a range of positions is replaced by a
+    // shorter summary, leaving the surviving positions untouched. When set, the allocator skips the
+    // "sequence positions remain consecutive" check; positions within the batch must still not
+    // decrease. Must be called after llama_batch_ext_init() and before llama_process().
+    LLAMA_API void llama_batch_ext_set_skip_pos_continuity(
+                                struct llama_batch_ext * batch,
+                                               bool      value);
+
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
 
     // Return values are the same as llama_decode()

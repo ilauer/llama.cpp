@@ -493,7 +493,7 @@ bool llama_batch_allocr::init(
 
             const llama_pos p0 = mem ? mem->seq_pos_max(s) : -1;
 
-            if (p0 >= 0) {
+            if (p0 >= 0 && !batch_inp.skip_pos_continuity) {
                 bool ok = true;
 
                 if (seq_pos_min(s) != p0 + 1) {
@@ -1327,6 +1327,7 @@ void llama_batch_ext::clear() {
     state .clear();
     span_types.clear();
     n_embd = 0;
+    skip_pos_continuity = false;
 }
 
 int32_t llama_batch_ext::add_token(llama_seq_id seq_id) {
@@ -1584,6 +1585,10 @@ bool llama_batch_ext_add_seq(llama_batch_ext * batch, int32_t idx, llama_seq_id 
 
 bool llama_batch_ext_set_pos(llama_batch_ext * batch, int32_t idx, const llama_pos * pos) {
     return batch->set_token_pos(idx, pos);
+}
+
+void llama_batch_ext_set_skip_pos_continuity(llama_batch_ext * batch, bool value) {
+    batch->skip_pos_continuity = value;
 }
 
 bool llama_batch_ext_set_embd_token(llama_batch_ext * batch, int32_t idx, llama_embd embd) {

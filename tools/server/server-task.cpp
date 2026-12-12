@@ -1726,6 +1726,26 @@ json server_task_result_slot_erase::to_json() {
 }
 
 //
+// server_task_result_kv_edit
+//
+json server_task_result_kv_edit::to_json() {
+    return json {
+        { "id_slot",          id_slot          },
+        { "p0",               p0               },
+        { "p1",               p1               },
+        { "n_summary_tokens", n_summary_tokens },
+        { "t_ms",             t_ms             },
+    };
+}
+
+//
+// server_task_result_kv_stats
+//
+json server_task_result_kv_stats::to_json() {
+    return stats;
+}
+
+//
 // server_task_result_get_lora
 //
 

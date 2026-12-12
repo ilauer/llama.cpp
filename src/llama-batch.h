@@ -126,6 +126,10 @@ struct llama_batch_ext {
     // must be either n_embd_inp or n_embd_inp_enc; encode/decode verify it against the graph input
     size_t n_embd = 0;
 
+    // allow batch positions that do not continue from the last position stored in the memory module,
+    // see llama_batch_ext_set_skip_pos_continuity(); used for in-place KV edits
+    bool skip_pos_continuity = false;
+
     struct token {
         llama_token  id = LLAMA_TOKEN_NULL;
         bool         has_embd = false; // whether embd_off is set
