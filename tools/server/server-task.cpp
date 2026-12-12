@@ -1734,6 +1734,8 @@ json server_task_result_kv_edit::to_json() {
         { "p0",               p0               },
         { "p1",               p1               },
         { "n_summary_tokens", n_summary_tokens },
+        { "n_tokens_repaired", n_tokens_repaired },
+        { "reprefilled",      reprefilled      },
         { "t_ms",             t_ms             },
     };
 }

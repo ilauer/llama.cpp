@@ -1729,6 +1729,36 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CACHE_IDLE_SLOTS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--kv-repair-window"}, "N",
+        string_format("number of tokens after a mid-span KV edit whose KV is recomputed to bound attention drift (default: %d, 0 = disable)", params.kv_repair_window),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("kv-repair-window must be non-negative");
+            }
+            params.kv_repair_window = value;
+        }
+    ).set_env("LLAMA_ARG_KV_REPAIR_WINDOW").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--kv-drift-max-edits"}, "N",
+        string_format("force a true re-prefill of the slot after this many KV edits since the last re-prefill (default: %d, 0 = disable)", params.kv_drift_max_edits),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("kv-drift-max-edits must be non-negative");
+            }
+            params.kv_drift_max_edits = value;
+        }
+    ).set_env("LLAMA_ARG_KV_DRIFT_MAX_EDITS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--kv-drift-max-tokens"}, "N",
+        string_format("force a true re-prefill of the slot after this many generated tokens since the last re-prefill (default: %d, 0 = disable)", params.kv_drift_max_tokens),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("kv-drift-max-tokens must be non-negative");
+            }
+            params.kv_drift_max_tokens = value;
+        }
+    ).set_env("LLAMA_ARG_KV_DRIFT_MAX_TOKENS").set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--context-shift"},
         {"--no-context-shift"},
         string_format("whether to use context shift on infinite text generation (default: %s)", params.ctx_shift ? "enabled" : "disabled"),

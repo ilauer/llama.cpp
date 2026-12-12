@@ -281,6 +281,22 @@ struct server_slot {
     uint64_t kv_tokens_removed  = 0; // total KV cells removed by edits
     uint64_t kv_tokens_summary  = 0; // total summary tokens written by edits
 
+    // drift budget: tokens of drift since the last true re-prefill; only tracked once the slot has edits
+    uint64_t kv_edits_since_regen = 0; // KV edits applied since the last true re-prefill
+    uint64_t kv_gen_since_regen   = 0; // tokens generated since the last true re-prefill
+
+    // edit log: enough to reconstruct the current token layout, since positions never shift.
+    // kv_base is the token list the log is replayed on; mid-span edits keep prompt.tokens as the
+    // original list, so kv_base stays valid until a tail-inclusive edit rebuilds it (then the log
+    // is reset, because the view is contiguous again).
+    struct kv_span {
+        llama_pos   p0      = 0;
+        llama_pos   p1      = 0;
+        llama_tokens summary;
+    };
+    std::vector<kv_span> kv_log;
+    llama_tokens         kv_base;
+
     // multimodal
     mtmd_context * mctx = nullptr;
     mtmd::batch_ptr mbatch = nullptr;
@@ -405,6 +421,63 @@ struct server_slot {
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
+
+        // a full clear is equivalent to a re-prefill: the drift budget restarts
+        kv_edits_since_regen = 0;
+        kv_gen_since_regen   = 0;
+    }
+
+    std::vector<std::pair<llama_pos, llama_token>> kv_tokens_in(llama_pos pos_start, llama_pos pos_end) const {
+        // replay the edit log on the base token list; each edit replaces [p0, p1) with its summary
+        // at p0, so positions never shift and gaps (freed cells) are simply uncovered regions
+        std::vector<std::pair<llama_pos, llama_tokens>> layout;
+        layout.emplace_back((llama_pos) 0, kv_base);
+
+        for (const kv_span & e : kv_log) {
+            std::vector<std::pair<llama_pos, llama_tokens>> next;
+            for (auto & s : layout) {
+                const llama_pos s0 = s.first;
+                const llama_pos s1 = s.first + (llama_pos) s.second.size();
+                const llama_tokens & t = s.second;
+
+                // part of the segment before the edited span
+                if (s0 < e.p0) {
+                    const llama_pos n = std::min(e.p0, s1) - s0;
+                    next.emplace_back(s0, llama_tokens(t.begin(), t.begin() + n));
+                }
+                // part of the segment after the edited span
+                if (s1 > e.p1) {
+                    const llama_pos off = std::max(e.p1, s0) - s0;
+                    next.emplace_back(std::max(e.p1, s0), llama_tokens(t.begin() + off, t.end()));
+                }
+            }
+            // the summary occupies [p0, p0 + n); [p0 + n, p1) becomes a gap
+            next.emplace_back(e.p0, e.summary);
+            std::sort(next.begin(), next.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+            layout = std::move(next);
+        }
+
+        std::vector<std::pair<llama_pos, llama_token>> out;
+        for (auto & s : layout) {
+            const llama_pos s0 = s.first;
+            const llama_pos s1 = s.first + (llama_pos) s.second.size();
+            const llama_pos a  = std::max(s0, pos_start);
+            const llama_pos b  = std::min(s1, pos_end);
+            for (llama_pos p = a; p < b; ++p) {
+                out.emplace_back(p, s.second[(size_t) (p - s0)]);
+            }
+        }
+
+        // generated tokens live beyond the log's coverage: prompt.tokens holds the base list
+        // (or the rebuilt compacted view) plus appended generated tokens, whose positions match
+        // their indices in that list
+        const llama_tokens & all_tokens = prompt.tokens.get_tokens();
+        const llama_pos gen_start = std::max(pos_start, (llama_pos) kv_base.size());
+        const llama_pos gen_end   = std::min(pos_end, (llama_pos) all_tokens.size());
+        for (llama_pos p = gen_start; p < gen_end; ++p) {
+            out.emplace_back(p, all_tokens[(size_t) p]);
+        }
+        return out;
     }
 
     std::vector<common_adapter_lora_info> lora;
@@ -686,6 +759,11 @@ struct server_slot {
 
         prompt.tokens.push_back(tok_track);
         prompt.tokens.insert(spec_draft);
+
+        // drift budget accounting: only meaningful once the slot carries KV edits
+        if (kv_n_edits > 0) {
+            kv_gen_since_regen += 1;
+        }
     }
 
     void release() {
@@ -3434,6 +3512,80 @@ private:
 
                     const int64_t t_start = ggml_time_us();
 
+                    // drift budget: once too many edits or too many generated tokens have accumulated
+                    // since the last re-prefill, the surgical KV edits are no longer trustworthy and the
+                    // whole slot is rebuilt from the post-edit view instead
+                    const bool drift_exceeded =
+                        (params_base.kv_drift_max_edits  > 0 && slot->kv_edits_since_regen >= (uint64_t) params_base.kv_drift_max_edits) ||
+                        (params_base.kv_drift_max_tokens > 0 && slot->kv_gen_since_regen   >= (uint64_t) params_base.kv_drift_max_tokens);
+
+                    // record the edit so the token layout can be reconstructed later; kv_base is the
+                    // token list the log replays on and stays valid until a tail-inclusive edit rebuilds it
+                    if (slot->kv_log.empty()) {
+                        slot->kv_base = slot->prompt.tokens.get_tokens();
+                    }
+                    slot->kv_log.push_back({ p0, p1, summary_tokens });
+
+                    if (drift_exceeded) {
+                        // true re-prefill: compact the post-edit view (including this edit) into a
+                        // contiguous token list, clear the slot and prefill it from scratch
+                        const auto view = slot->kv_tokens_in(0, pos_end);
+
+                        llama_tokens compacted;
+                        compacted.reserve(view.size());
+                        for (const auto & kv : view) {
+                            compacted.push_back(kv.second);
+                        }
+
+                        slot->prompt_clear();
+
+                        int ret = 0;
+                        common_batch batch(ctx_tgt);
+                        for (size_t i = 0; i < compacted.size(); ++i) {
+                            batch.add(compacted[i], (llama_pos) i, slot->id, false);
+                        }
+
+                        const int32_t n_batch = llama_n_batch(ctx_tgt);
+                        for (int32_t off = 0; off < batch.size(); off += n_batch) {
+                            const int32_t n = std::min<int32_t>(n_batch, batch.size() - off);
+                            llama_batch_ext * sub = batch.get_sub_batch(off, n);
+                            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, sub);
+                            if (ret != 0) {
+                                break;
+                            }
+                        }
+
+                        slot->prompt.tokens = server_tokens(compacted, false);
+                        slot->kv_base       = compacted;
+                        slot->kv_log.clear();
+
+                        slot->kv_n_edits        += 1;
+                        slot->kv_tokens_removed += (uint64_t) (p1 - p0);
+                        slot->kv_tokens_summary += summary_tokens.size();
+
+                        if (ret != 0) {
+                            send_error(task, "KV edit failed: the re-prefill of the compacted view failed", ERROR_TYPE_SERVER);
+                            break;
+                        }
+
+                        const double t_ms = (ggml_time_us() - t_start) / 1000.0;
+
+                        SRV_INF("slot %d: KV edit [%d, %d) -> %zu summary tokens, drift budget exceeded, re-prefilled %zu tokens in %.2f ms\n",
+                                id_slot, (int) p0, (int) p1, summary_tokens.size(), compacted.size(), t_ms);
+
+                        auto res = std::make_unique<server_task_result_kv_edit>();
+                        res->id                = task.id;
+                        res->id_slot           = id_slot;
+                        res->p0                = p0;
+                        res->p1                = p1;
+                        res->n_summary_tokens  = summary_tokens.size();
+                        res->n_tokens_repaired = compacted.size();
+                        res->reprefilled       = true;
+                        res->t_ms              = t_ms;
+                        queue_results.send(std::move(res));
+                        break;
+                    }
+
                     // remove the KV cells of the edited span; positions of the suffix are left untouched
                     slot->mem.seq_rm(slot->id, p0, p1);
 
@@ -3463,9 +3615,45 @@ private:
                         }
                     }
 
-                    slot->kv_n_edits        += 1;
-                    slot->kv_tokens_removed += (uint64_t) (p1 - p0);
-                    slot->kv_tokens_summary += summary_tokens.size();
+                    // repair window: the KV of the tokens following the edited span was computed while
+                    // attending to the pre-edit prefix; recompute the first W suffix tokens so the drift
+                    // stays bounded to positions beyond the window
+                    size_t n_tokens_repaired = 0;
+                    if (ret == 0 && p1 < pos_end && params_base.kv_repair_window > 0) {
+                        const llama_pos p_repair_end = std::min<llama_pos>(pos_end, p1 + params_base.kv_repair_window);
+
+                        // the suffix tokens are the current layout, not prompt.tokens: with stacked edits
+                        // a position may hold a token of an earlier summary
+                        const auto suffix = slot->kv_tokens_in(p1, p_repair_end);
+
+                        // free the stale suffix KV, then recompute it at its original positions
+                        slot->mem.seq_rm(slot->id, p1, p_repair_end);
+
+                        common_batch batch(ctx_tgt);
+                        for (const auto & kv : suffix) {
+                            batch.add(kv.second, kv.first, slot->id, false);
+                        }
+
+                        const int32_t n_batch = llama_n_batch(ctx_tgt);
+                        for (int32_t off = 0; off < batch.size(); off += n_batch) {
+                            const int32_t n = std::min<int32_t>(n_batch, batch.size() - off);
+                            llama_batch_ext * sub = batch.get_sub_batch(off, n);
+                            // the repaired positions restart at p1, which does not continue from the last
+                            // position stored in the KV cache; the allocator check must be skipped
+                            llama_batch_ext_set_skip_pos_continuity(sub, true);
+                            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, sub);
+                            if (ret != 0) {
+                                break;
+                            }
+                        }
+
+                        n_tokens_repaired = (size_t) (p_repair_end - p1);
+                    }
+
+                    slot->kv_n_edits           += 1;
+                    slot->kv_tokens_removed    += (uint64_t) (p1 - p0);
+                    slot->kv_tokens_summary    += summary_tokens.size();
+                    slot->kv_edits_since_regen += 1;
 
                     if (ret != 0) {
                         // the span is already removed: the slot cannot be used until it is re-prefilled
@@ -3475,8 +3663,8 @@ private:
 
                     const double t_ms = (ggml_time_us() - t_start) / 1000.0;
 
-                    SRV_INF("slot %d: KV edit [%d, %d) -> %zu summary tokens in %.2f ms\n",
-                            id_slot, (int) p0, (int) p1, summary_tokens.size(), t_ms);
+                    SRV_INF("slot %d: KV edit [%d, %d) -> %zu summary tokens, repaired %zu, in %.2f ms\n",
+                            id_slot, (int) p0, (int) p1, summary_tokens.size(), n_tokens_repaired, t_ms);
 
                     // tail-inclusive edit: the post-edit view is fully contiguous (prefix + summary),
                     // so update the slot's token list to the compacted view. subsequent requests must
@@ -3484,25 +3672,34 @@ private:
                     // mid-span edits keep the original token list: the surviving suffix keeps its
                     // original positions, which the naive pos == token-index accounting cannot express.
                     if (p1 == pos_end) {
-                        const llama_tokens & old_tokens = slot->prompt.tokens.get_tokens();
+                        // the prefix is the current token layout, not prompt.tokens: with stacked edits
+                        // a position may hold a token of an earlier summary. (If an earlier edit left a
+                        // gap the compacted view cannot be represented exactly; the drift budget's
+                        // re-prefill is the recovery path.)
+                        const auto prefix = slot->kv_tokens_in(0, p0);
                         llama_tokens compacted;
-                        compacted.reserve((size_t) p0 + summary_tokens.size());
-                        for (llama_pos i = 0; i < p0; ++i) {
-                            compacted.push_back(old_tokens[(size_t) i]);
+                        compacted.reserve(prefix.size() + summary_tokens.size());
+                        for (const auto & kv : prefix) {
+                            compacted.push_back(kv.second);
                         }
                         for (const auto tok : summary_tokens) {
                             compacted.push_back(tok);
                         }
                         slot->prompt.tokens = server_tokens(compacted, false);
+
+                        // the view is contiguous again: restart the edit log on the compacted list
+                        slot->kv_base  = compacted;
+                        slot->kv_log.clear();
                     }
 
                     auto res = std::make_unique<server_task_result_kv_edit>();
-                    res->id               = task.id;
-                    res->id_slot          = id_slot;
-                    res->p0               = p0;
-                    res->p1               = p1;
-                    res->n_summary_tokens = summary_tokens.size();
-                    res->t_ms             = t_ms;
+                    res->id                = task.id;
+                    res->id_slot           = id_slot;
+                    res->p0                = p0;
+                    res->p1                = p1;
+                    res->n_summary_tokens  = summary_tokens.size();
+                    res->n_tokens_repaired = n_tokens_repaired;
+                    res->t_ms              = t_ms;
                     queue_results.send(std::move(res));
                 } break;
             case SERVER_TASK_TYPE_KV_STATS:
@@ -3525,6 +3722,8 @@ private:
                             { "n_edits",           slot.kv_n_edits            },
                             { "n_tokens_removed",  slot.kv_tokens_removed     },
                             { "n_tokens_summary",  slot.kv_tokens_summary     },
+                            { "n_edits_since_regen",    slot.kv_edits_since_regen },
+                            { "n_tokens_since_regen",   slot.kv_gen_since_regen   },
                             { "is_processing",     slot.is_processing()       },
                         };
 

@@ -512,7 +512,10 @@ bool llama_batch_allocr::init(
                 }
             }
 
-            if (seq_pos_max(s) - seq_pos_min(s) + 1 > (int) seq_pos[s].size()) {
+            // with skip_pos_continuity the caller takes responsibility for the batch layout,
+            // e.g. KV-edit repair batches that skip freed cells
+            if (!batch_inp.skip_pos_continuity &&
+                    seq_pos_max(s) - seq_pos_min(s) + 1 > (int) seq_pos[s].size()) {
                 LLAMA_LOG_ERROR("%s: sequence %d positions are not continuous\n", __func__, s);
                 return false;
             }
