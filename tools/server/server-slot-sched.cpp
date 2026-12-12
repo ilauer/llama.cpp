@@ -22,7 +22,11 @@ server_prompt_reuse server_prompt::get_reuse(int32_t n_prefix, bool has_new_toke
     // a state or a checkpoint is useful when its pos_min is below this threshold
     const auto pos_min_thold = std::max(0, n_swa > 0 ? pos_eval - n_swa + 2 : pos_eval);
 
-    if (pos_min < pos_min_thold) {
+    // a state that starts at position 0 covers the whole SWA window by definition, even when
+    // pos_min_thold collapses to 0 for short prompts (same reasoning as the checkpoint workaround
+    // below, see [TAG_CHECKPOINTS_FIX_POS_MIN]); this is what keeps KV edits (which clear the
+    // checkpoints) reusable on SWA models
+    if (pos_min < pos_min_thold || pos_min == 0) {
         return res;
     }
 
