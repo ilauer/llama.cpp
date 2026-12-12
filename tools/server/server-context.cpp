@@ -3488,6 +3488,14 @@ private:
                         send_error(task, "KV edits are not supported while --cache-idle-slots is enabled, restart the server with --no-cache-idle-slots", ERROR_TYPE_NOT_SUPPORTED);
                         break;
                     }
+                    // recurrent/hybrid models compress the whole prefix into a rolling state: a removed
+                    // span cannot be rolled back beyond the last ubatch's snapshots, and the surviving
+                    // suffix's state already absorbed the removed tokens, so in-place edits are unsound
+                    // (seq_rm on the recurrent half can fail, which is fatal in the task loop)
+                    if (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt)) {
+                        send_error(task, "KV edits are not supported on recurrent/hybrid models", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
 
                     const llama_pos p0 = task.kv_edit.p0;
                     const llama_pos p1 = task.kv_edit.p1;
@@ -3656,8 +3664,13 @@ private:
                     slot->kv_edits_since_regen += 1;
 
                     if (ret != 0) {
-                        // the span is already removed: the slot cannot be used until it is re-prefilled
-                        send_error(task, "KV edit failed: unable to write the summary KV, the slot must be re-prefilled", ERROR_TYPE_SERVER);
+                        // the span is already removed: the slot's KV is inconsistent. clear it so the
+                        // next request routed here re-prefills from scratch instead of decoding on top
+                        // of holes (which would corrupt later seq_rm calls)
+                        slot->prompt_clear();
+                        slot->kv_base.clear();
+                        slot->kv_log.clear();
+                        send_error(task, "KV edit failed: unable to write the summary KV, the slot was cleared and must be re-prefilled", ERROR_TYPE_SERVER);
                         break;
                     }
 

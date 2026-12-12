@@ -453,8 +453,10 @@ bool llama_batch_allocr::init(
         }
 
         // M-RoPE case: allow position to "jump" forward only (non-continuous positions are allowed)
+        // with skip_pos_continuity the caller takes responsibility for the batch layout,
+        // e.g. KV-edit mini-prefill/repair batches that rewrite cells below the stored max position
         for (uint32_t s = 0; s < n_seq_max; ++s) {
-            if (seq_pos[s].empty()) {
+            if (seq_pos[s].empty() || batch_inp.skip_pos_continuity) {
                 continue;
             }
 
