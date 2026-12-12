@@ -3508,6 +3508,16 @@ private:
                         break;
                     }
 
+                    // an edit up to the very end of the prompt would free the last cached position,
+                    // which every following append-only resend must re-evaluate ("need to evaluate at
+                    // least 1 token"); that position would then fall inside the freed gap and fail the
+                    // position-continuity check, aborting the server, so tail-inclusive edits are
+                    // rejected (compaction should always leave a recent, uncompacted tail anyway)
+                    if (p1 == pos_end) {
+                        send_error(task, "KV edits must leave at least one position after the edited span (p1 < end of prompt)", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+
                     const llama_tokens summary_tokens = common_tokenize(ctx_tgt, task.kv_edit.summary_text, false, true);
 
                     // the summary must fit into the edited span; a span that does not exceed the summary
