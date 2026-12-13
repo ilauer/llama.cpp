@@ -684,7 +684,7 @@ struct server_task_result_kv_edit : server_task_result {
     int id_slot = -1;
     llama_pos p0 = 0;
     llama_pos p1 = 0;
-    size_t n_summary_tokens = 0; // KV cells written at positions [p0, p0 + n)
+    size_t n_summary_tokens = 0; // KV cells written at positions [p1 - n, p1)
     size_t n_tokens_repaired = 0; // suffix tokens whose KV was recomputed after the edit
     bool reprefilled = false; // whether the drift budget forced a true re-prefill of the slot
     double t_ms = 0.0;

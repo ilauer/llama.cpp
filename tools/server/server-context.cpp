@@ -1,5 +1,6 @@
 #include "server-context.h"
 #include <atomic>
+#include <limits>
 #include <thread>
 #include "base64.hpp"
 #include "server-chat.h"
@@ -427,6 +428,11 @@ struct server_slot {
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
+
+        // a full clear removes all KV state: the edit log and its token base described cells that no
+        // longer exist, and a later KV edit must rebuild kv_base from the new prompt
+        kv_base.clear();
+        kv_log.clear();
 
         // a full clear is equivalent to a re-prefill: the drift budget restarts
         kv_edits_since_regen = 0;
@@ -6310,9 +6316,20 @@ void server_routes::init_routes() {
         {
             server_task task(SERVER_TASK_TYPE_SLOT_KV_EDIT);
             task.id = rd.get_new_id();
-            task.kv_edit.id_slot        = data.at("id_slot").get<int>();
-            task.kv_edit.p0             = data.at("p0").get<llama_pos>();
-            task.kv_edit.p1             = data.at("p1").get<llama_pos>();
+            // extract as int64 first: get<int>() silently truncates values outside the int32 range
+            // (e.g. 3000000000 -> -1294967296) instead of throwing
+            try {
+                const int64_t id_slot_i = data.at("id_slot").get<int64_t>();
+                if (id_slot_i < 0 || id_slot_i > std::numeric_limits<int>::max()) {
+                    throw std::out_of_range("id_slot out of range");
+                }
+                task.kv_edit.id_slot        = (int) id_slot_i;
+                task.kv_edit.p0             = data.at("p0").get<llama_pos>();
+                task.kv_edit.p1             = data.at("p1").get<llama_pos>();
+            } catch (const std::exception &) {
+                res->error(format_error_response("KV edit parameters out of range", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
             task.kv_edit.summary_text   = data.at("summary");
             rd.post_task(std::move(task));
         }

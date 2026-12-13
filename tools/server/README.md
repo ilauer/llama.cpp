@@ -1365,6 +1365,32 @@ Not supported (returns 501) on multimodal slots, draft-model slots, slots affect
 - `n_tokens_repaired`: suffix tokens whose KV was recomputed (repair window and/or drift re-prefill)
 - `reprefilled`: whether the drift budget forced a full re-prefill of the post-edit tail
 
+### GET `/kv/stats`: Get KV compaction statistics per slot
+
+Returns one entry per slot that has a cached prompt or has received KV edits (see `POST /kv/edit`):
+
+```json
+[
+    {
+        "id_slot": 0,
+        "n_prompt_tokens": 20576,
+        "pos_min": 0,
+        "pos_max": 20575,
+        "n_edits": 4,
+        "n_tokens_removed": 22000,
+        "n_tokens_summary": 96,
+        "n_edits_since_regen": 1,
+        "n_tokens_since_regen": 15012,
+        "is_processing": false
+    }
+]
+```
+
+- `n_prompt_tokens`: tokens of the slot's prompt as last sent by the client (the wire view)
+- `pos_min` / `pos_max`: the slot's KV position range in the memory module
+- `n_edits` / `n_tokens_removed` / `n_tokens_summary`: cumulative edit statistics
+- `n_edits_since_regen` / `n_tokens_since_regen`: drift counters; reset by a full re-prefill or slot clear
+
 ### GET `/lora-adapters`: Get list of all LoRA adapters
 
 This endpoint returns the loaded LoRA adapters. You can add adapters using `--lora` when starting the server, for example: `--lora my_adapter_1.gguf --lora my_adapter_2.gguf ...`
