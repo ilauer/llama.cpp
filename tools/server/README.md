@@ -169,6 +169,9 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `-cram, --cache-ram N` | set the maximum cache size in MiB (default: 8192, 0 for decision models, -1 - no limit, 0 - disable)[(more info)](https://github.com/ggml-org/llama.cpp/pull/16391)<br/>(env: LLAMA_ARG_CACHE_RAM) |
 | `-kvu, --kv-unified, -no-kvu, --no-kv-unified` | use single unified KV buffer shared across all sequences (default: enabled if number of slots is auto)<br/>(env: LLAMA_ARG_KV_UNIFIED) |
 | `--cache-idle-slots, --no-cache-idle-slots` | save idle slots to the prompt cache on new task, and clear them when using unified KV (default: enabled, requires cache-ram)<br/>(env: LLAMA_ARG_CACHE_IDLE_SLOTS) |
+| `--kv-repair-window N` | number of tokens after a mid-span `/kv/edit` whose KV is recomputed to bound attention drift (default: 512, 0 = disable)<br/>(env: LLAMA_ARG_KV_REPAIR_WINDOW) |
+| `--kv-drift-max-edits N` | re-prefill the full post-edit tail after this many KV edits since the last re-prefill (default: 3, 0 = disable)<br/>(env: LLAMA_ARG_KV_DRIFT_MAX_EDITS) |
+| `--kv-drift-max-tokens N` | re-prefill the full post-edit tail after this many generated tokens since the last re-prefill (default: 8192, 0 = disable)<br/>(env: LLAMA_ARG_KV_DRIFT_MAX_TOKENS) |
 | `--context-shift, --no-context-shift` | whether to use context shift on infinite text generation (default: disabled)<br/>(env: LLAMA_ARG_CONTEXT_SHIFT) |
 | `-r, --reverse-prompt PROMPT` | halt generation at PROMPT, return control in interactive mode |
 | `-sp, --special` | special tokens output enabled (default: false) |
@@ -1320,6 +1323,47 @@ In *router mode* the query param `?model={model_id}` has to be set. This endpoin
     "n_erased": 1745
 }
 ```
+
+### POST `/kv/edit`: Rewrite the KV cache of a slot in place.
+
+Replaces the cached KV of positions `[p0, p1)` of the slot's prompt with the KV of a short `summary` text, end-aligned at `[p1 - n, p1)` for `n` summary tokens; the freed region `[p0, p1 - n)` becomes empty in the model-visible view. Positions outside the span keep their original KV. This lets a client compact a long session without resending the whole prompt: the next append-only request reuses the edited prefix via the normal cache-reuse path and only evaluates the new suffix.
+
+Tokens after the edited span keep KV computed under the old context; `--kv-repair-window` recomputes the KV of the first N tokens after the span to bound attention drift, and `--kv-drift-max-edits` / `--kv-drift-max-tokens` force a full re-prefill of the post-edit tail (at the original positions) once enough edits or generated tokens have accumulated.
+
+Not supported (returns 501) on multimodal slots, draft-model slots, slots affected by `--cache-idle-slots`, recurrent/hybrid models, and SWA models running with unified KV and `--parallel > 1` (use `--parallel 1` or drop `--kv-unified` for those models).
+
+**Request**
+
+```json
+{
+    "id_slot": 0,
+    "p0": 128,
+    "p1": 15000,
+    "summary": "The user discussed X. Key facts: ..."
+}
+```
+
+- `id_slot`: target slot (see `GET /slots`)
+- `p0`, `p1`: half-open position range of the slot's cached prompt to replace; `0 <= p0 < p1 <= n_cached` and `p1` must not equal the end of the cached prompt
+- `summary`: replacement text, tokenized server-side; it must fit into the span (`len(summary) <= p1 - p0`, otherwise 400). Its KV is end-aligned at `[p1 - n, p1)` so it stays adjacent to the surviving tail; the freed region `[p0, p1 - n)` is empty in the model-visible view
+
+**Response format**
+
+```json
+{
+    "id_slot": 0,
+    "p0": 128,
+    "p1": 15000,
+    "n_summary_tokens": 24,
+    "n_tokens_repaired": 512,
+    "reprefilled": false,
+    "t_ms": 18.4
+}
+```
+
+- `n_summary_tokens`: KV cells written at `[p0, p0 + n)`
+- `n_tokens_repaired`: suffix tokens whose KV was recomputed (repair window and/or drift re-prefill)
+- `reprefilled`: whether the drift budget forced a full re-prefill of the post-edit tail
 
 ### GET `/lora-adapters`: Get list of all LoRA adapters
 

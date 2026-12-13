@@ -208,8 +208,9 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_SLOT_KV_EDIT
     // replace the KV cells of positions [p0, p1) of the slot's sequence with the KV of summary_tokens,
-    // the summary tokens are written at positions p0, p0 + 1, ..., p0 + n - 1; positions beyond the
-    // summary keep their original KV (diff-layer compaction: no re-rotation, no position reassignment)
+    // end-aligned: the summary tokens are written at positions p1 - n, ..., p1 - 1 and the freed region
+    // [p0, p1 - n) stays empty in the model-visible view; positions outside the span keep their original
+    // KV (diff-layer compaction: no re-rotation, no position reassignment)
     struct kv_edit {
         int id_slot = -1;
         llama_pos p0 = 0;
