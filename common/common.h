@@ -672,8 +672,8 @@ struct common_params {
 
     // KV diff-layer compaction params (see /kv/edit)
     int32_t kv_repair_window    = 512;   // tokens after a mid-span KV edit whose KV is recomputed to bound attention drift, 0 = disable
-    int32_t kv_drift_max_edits  = 3;     // force a true re-prefill after this many KV edits since the last re-prefill, 0 = disable
-    int32_t kv_drift_max_tokens = 8192;  // force a true re-prefill after this many generated tokens since the last re-prefill, 0 = disable
+    int32_t kv_drift_max_edits  = 3;     // re-prefill the full tail after this many KV edits since the last re-prefill, 0 = disable
+    int32_t kv_drift_max_tokens = 8192;  // re-prefill the full tail after this many generated tokens since the last re-prefill, 0 = disable
 
     // llama-connect params
     bool        server_connect      = false;

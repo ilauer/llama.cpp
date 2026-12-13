@@ -1740,7 +1740,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_KV_REPAIR_WINDOW").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--kv-drift-max-edits"}, "N",
-        string_format("force a true re-prefill of the slot after this many KV edits since the last re-prefill (default: %d, 0 = disable)", params.kv_drift_max_edits),
+        string_format("re-prefill the full post-edit tail after this many KV edits since the last re-prefill (default: %d, 0 = disable)", params.kv_drift_max_edits),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("kv-drift-max-edits must be non-negative");
@@ -1750,7 +1750,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_env("LLAMA_ARG_KV_DRIFT_MAX_EDITS").set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
         {"--kv-drift-max-tokens"}, "N",
-        string_format("force a true re-prefill of the slot after this many generated tokens since the last re-prefill (default: %d, 0 = disable)", params.kv_drift_max_tokens),
+        string_format("re-prefill the full post-edit tail after this many generated tokens since the last re-prefill (default: %d, 0 = disable)", params.kv_drift_max_tokens),
         [](common_params & params, int value) {
             if (value < 0) {
                 throw std::invalid_argument("kv-drift-max-tokens must be non-negative");

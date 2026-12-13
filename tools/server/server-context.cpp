@@ -287,14 +287,14 @@ struct server_slot {
     uint64_t kv_tokens_removed  = 0; // total KV cells removed by edits
     uint64_t kv_tokens_summary  = 0; // total summary tokens written by edits
 
-    // drift budget: tokens of drift since the last true re-prefill; only tracked once the slot has edits
-    uint64_t kv_edits_since_regen = 0; // KV edits applied since the last true re-prefill
-    uint64_t kv_gen_since_regen   = 0; // tokens generated since the last true re-prefill
+    // drift budget: tokens of drift since the last full-tail re-prefill; only tracked once the slot has edits
+    uint64_t kv_edits_since_regen = 0; // KV edits applied since the last full-tail re-prefill
+    uint64_t kv_gen_since_regen   = 0; // tokens generated since the last full-tail re-prefill
 
     // edit log: enough to reconstruct the current token layout, since positions never shift.
     // kv_base is the token list the log is replayed on; mid-span edits keep prompt.tokens as the
-    // original list, so kv_base stays valid until a tail-inclusive edit rebuilds it (then the log
-    // is reset, because the view is contiguous again).
+    // original list, so kv_base stays valid until the resubmit rebase drops the log (the summary
+    // cells below n_past are permanent KV state from then on).
     struct kv_span {
         llama_pos   p0      = 0;
         llama_pos   p1      = 0;
@@ -435,7 +435,9 @@ struct server_slot {
 
     std::vector<std::pair<llama_pos, llama_token>> kv_tokens_in(llama_pos pos_start, llama_pos pos_end) const {
         // replay the edit log on the base token list; each edit replaces [p0, p1) with its summary
-        // at p0, so positions never shift and gaps (freed cells) are simply uncovered regions
+        // ending at p1 (adjacent to the surviving tail: sliding-window layers must be able to see
+        // the summary from the first tail token), so positions never shift and [p0, p1 - n) becomes
+        // an uncovered gap
         std::vector<std::pair<llama_pos, llama_tokens>> layout;
         layout.emplace_back((llama_pos) 0, kv_base);
 
@@ -457,8 +459,8 @@ struct server_slot {
                     next.emplace_back(std::max(e.p1, s0), llama_tokens(t.begin() + off, t.end()));
                 }
             }
-            // the summary occupies [p0, p0 + n); [p0 + n, p1) becomes a gap
-            next.emplace_back(e.p0, e.summary);
+            // the summary occupies [p1 - n, p1): end-aligned so the kept tail stays adjacent to it
+            next.emplace_back(e.p1 - (llama_pos) e.summary.size(), e.summary);
             std::sort(next.begin(), next.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
             layout = std::move(next);
         }
@@ -3537,78 +3539,21 @@ private:
                     const int64_t t_start = ggml_time_us();
 
                     // drift budget: once too many edits or too many generated tokens have accumulated
-                    // since the last re-prefill, the surgical KV edits are no longer trustworthy and the
-                    // whole slot is rebuilt from the post-edit view instead
+                    // since the last re-prefill, the surgical KV edits are no longer trustworthy. A true
+                    // re-prefill of the post-edit view (head + summary + whole tail, with the summary
+                    // end-aligned right before the tail) re-establishes the KV a fresh prefill would
+                    // produce while keeping the slot's token list append-only, so the next resend still
+                    // reuses it.
                     const bool drift_exceeded =
                         (params_base.kv_drift_max_edits  > 0 && slot->kv_edits_since_regen >= (uint64_t) params_base.kv_drift_max_edits) ||
                         (params_base.kv_drift_max_tokens > 0 && slot->kv_gen_since_regen   >= (uint64_t) params_base.kv_drift_max_tokens);
 
                     // record the edit so the token layout can be reconstructed later; kv_base is the
-                    // token list the log replays on and stays valid until a tail-inclusive edit rebuilds it
+                    // token list the log replays on
                     if (slot->kv_log.empty()) {
                         slot->kv_base = slot->prompt.tokens.get_tokens();
                     }
                     slot->kv_log.push_back({ p0, p1, summary_tokens });
-
-                    if (drift_exceeded) {
-                        // true re-prefill: compact the post-edit view (including this edit) into a
-                        // contiguous token list, clear the slot and prefill it from scratch
-                        const auto view = slot->kv_tokens_in(0, pos_end);
-
-                        llama_tokens compacted;
-                        compacted.reserve(view.size());
-                        for (const auto & kv : view) {
-                            compacted.push_back(kv.second);
-                        }
-
-                        slot->prompt_clear();
-
-                        int ret = 0;
-                        common_batch batch(ctx_tgt);
-                        for (size_t i = 0; i < compacted.size(); ++i) {
-                            batch.add(compacted[i], (llama_pos) i, slot->id, false);
-                        }
-
-                        const int32_t n_batch = llama_n_batch(ctx_tgt);
-                        for (int32_t off = 0; off < batch.size(); off += n_batch) {
-                            const int32_t n = std::min<int32_t>(n_batch, batch.size() - off);
-                            llama_batch_ext * sub = batch.get_sub_batch(off, n);
-                            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, sub);
-                            if (ret != 0) {
-                                break;
-                            }
-                        }
-
-                        slot->prompt.tokens = server_tokens(compacted, false);
-                        slot->kv_base       = compacted;
-                        slot->kv_log.clear();
-
-                        slot->kv_n_edits        += 1;
-                        slot->kv_tokens_removed += (uint64_t) (p1 - p0);
-                        slot->kv_tokens_summary += summary_tokens.size();
-
-                        if (ret != 0) {
-                            send_error(task, "KV edit failed: the re-prefill of the compacted view failed", ERROR_TYPE_SERVER);
-                            break;
-                        }
-
-                        const double t_ms = (ggml_time_us() - t_start) / 1000.0;
-
-                        SRV_INF("slot %d: KV edit [%d, %d) -> %zu summary tokens, drift budget exceeded, re-prefilled %zu tokens in %.2f ms\n",
-                                id_slot, (int) p0, (int) p1, summary_tokens.size(), compacted.size(), t_ms);
-
-                        auto res = std::make_unique<server_task_result_kv_edit>();
-                        res->id                = task.id;
-                        res->id_slot           = id_slot;
-                        res->p0                = p0;
-                        res->p1                = p1;
-                        res->n_summary_tokens  = summary_tokens.size();
-                        res->n_tokens_repaired = compacted.size();
-                        res->reprefilled       = true;
-                        res->t_ms              = t_ms;
-                        queue_results.send(std::move(res));
-                        break;
-                    }
 
                     // remove the KV cells of the edited span; positions of the suffix are left untouched
                     slot->mem.seq_rm(slot->id, p0, p1);
@@ -3616,21 +3561,25 @@ private:
                     // context checkpoints that cover the edited range are now stale
                     slot->prompt.checkpoints.clear();
 
-                    // mini-prefill: recompute the KV of the summary tokens and write them into the freed
-                    // cells at positions [p0, p0 + n). No logits are needed, so output is false everywhere.
+                    // mini-prefill: recompute the KV of the summary tokens and write it into the
+                    // freed cells at [p1 - n, p1). End-aligning the summary keeps it adjacent to the
+                    // surviving tail, so the first tail token's sliding-window layers see it exactly
+                    // as they would after a contiguous prefill of head + summary + tail. The freed
+                    // region below the summary stays empty. No logits are needed.
+                    const llama_pos p_summary = p1 - (llama_pos) summary_tokens.size();
                     int ret = 0;
                     if (!summary_tokens.empty()) {
                         common_batch batch(ctx_tgt);
                         for (size_t i = 0; i < summary_tokens.size(); ++i) {
-                            batch.add(summary_tokens[i], p0 + (llama_pos) i, slot->id, false);
+                            batch.add(summary_tokens[i], p_summary + (llama_pos) i, slot->id, false);
                         }
 
                         const int32_t n_batch = llama_n_batch(ctx_tgt);
                         for (int32_t off = 0; off < batch.size(); off += n_batch) {
                             const int32_t n = std::min<int32_t>(n_batch, batch.size() - off);
                             llama_batch_ext * sub = batch.get_sub_batch(off, n);
-                            // the summary positions restart at p0, which does not continue from the
-                            // last position stored in the KV cache; the allocator check must be skipped
+                            // the summary positions restart at p_summary, which does not continue from
+                            // the last position stored in the KV cache; the allocator check must be skipped
                             llama_batch_ext_set_skip_pos_continuity(sub, true);
                             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, sub);
                             if (ret != 0) {
@@ -3641,11 +3590,14 @@ private:
 
                     // repair window: the KV of the tokens following the edited span was computed while
                     // attending to the pre-edit prefix; recompute the first W suffix tokens so the drift
-                    // stays bounded to positions beyond the window
+                    // stays bounded to positions beyond the window. When the drift budget is exceeded the
+                    // whole tail is recomputed instead: together with the fresh summary cells this is the
+                    // true re-prefill of the post-edit view, at the slot's original positions.
                     size_t n_tokens_repaired = 0;
-                    if (ret == 0 && p1 < pos_end && params_base.kv_repair_window > 0) {
-                        const llama_pos p_repair_end = std::min<llama_pos>(pos_end, p1 + params_base.kv_repair_window);
-
+                    const llama_pos p_repair_end = drift_exceeded
+                        ? pos_end
+                        : std::min<llama_pos>(pos_end, p1 + params_base.kv_repair_window);
+                    if (ret == 0 && p1 < p_repair_end) {
                         // the suffix tokens are the current layout, not prompt.tokens: with stacked edits
                         // a position may hold a token of an earlier summary
                         const auto suffix = slot->kv_tokens_in(p1, p_repair_end);
@@ -3671,13 +3623,21 @@ private:
                             }
                         }
 
-                        n_tokens_repaired = (size_t) (p_repair_end - p1);
+                        if (ret == 0) {
+                            n_tokens_repaired = (size_t) (p_repair_end - p1);
+                        }
                     }
 
                     slot->kv_n_edits           += 1;
                     slot->kv_tokens_removed    += (uint64_t) (p1 - p0);
                     slot->kv_tokens_summary    += summary_tokens.size();
-                    slot->kv_edits_since_regen += 1;
+                    if (drift_exceeded) {
+                        // the whole tail was recomputed against the new summary: the drift is resolved
+                        slot->kv_edits_since_regen = 0;
+                        slot->kv_gen_since_regen   = 0;
+                    } else {
+                        slot->kv_edits_since_regen += 1;
+                    }
 
                     if (ret != 0) {
                         // the span is already removed: the slot's KV is inconsistent. clear it so the
@@ -3692,33 +3652,12 @@ private:
 
                     const double t_ms = (ggml_time_us() - t_start) / 1000.0;
 
-                    SRV_INF("slot %d: KV edit [%d, %d) -> %zu summary tokens, repaired %zu, in %.2f ms\n",
-                            id_slot, (int) p0, (int) p1, summary_tokens.size(), n_tokens_repaired, t_ms);
-
-                    // tail-inclusive edit: the post-edit view is fully contiguous (prefix + summary),
-                    // so update the slot's token list to the compacted view. subsequent requests must
-                    // then send the edited transcript instead of the original prompt.
-                    // mid-span edits keep the original token list: the surviving suffix keeps its
-                    // original positions, which the naive pos == token-index accounting cannot express.
-                    if (p1 == pos_end) {
-                        // the prefix is the current token layout, not prompt.tokens: with stacked edits
-                        // a position may hold a token of an earlier summary. (If an earlier edit left a
-                        // gap the compacted view cannot be represented exactly; the drift budget's
-                        // re-prefill is the recovery path.)
-                        const auto prefix = slot->kv_tokens_in(0, p0);
-                        llama_tokens compacted;
-                        compacted.reserve(prefix.size() + summary_tokens.size());
-                        for (const auto & kv : prefix) {
-                            compacted.push_back(kv.second);
-                        }
-                        for (const auto tok : summary_tokens) {
-                            compacted.push_back(tok);
-                        }
-                        slot->prompt.tokens = server_tokens(compacted, false);
-
-                        // the view is contiguous again: restart the edit log on the compacted list
-                        slot->kv_base  = compacted;
-                        slot->kv_log.clear();
+                    if (drift_exceeded) {
+                        SRV_INF("slot %d: KV edit [%d, %d) -> %zu summary tokens, drift budget exceeded, re-prefilled the %zu-token tail in %.2f ms\n",
+                                id_slot, (int) p0, (int) p1, summary_tokens.size(), n_tokens_repaired, t_ms);
+                    } else {
+                        SRV_INF("slot %d: KV edit [%d, %d) -> %zu summary tokens, repaired %zu, in %.2f ms\n",
+                                id_slot, (int) p0, (int) p1, summary_tokens.size(), n_tokens_repaired, t_ms);
                     }
 
                     auto res = std::make_unique<server_task_result_kv_edit>();
@@ -3728,6 +3667,7 @@ private:
                     res->p1                = p1;
                     res->n_summary_tokens  = summary_tokens.size();
                     res->n_tokens_repaired = n_tokens_repaired;
+                    res->reprefilled       = drift_exceeded;
                     res->t_ms              = t_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -4721,14 +4661,14 @@ private:
                             // the edit log is dropped here: the summary cells below n_past are now permanent KV
                             // state that future resends must reuse, and the old suffix beyond n_past is removed
                             // by the seq_rm below. Keeping the log would make kv_tokens_in() describe cells that
-                            // no longer exist. The next KV edit rebuilds kv_base from this list, and the drift
-                            // budget restarts with it; a true re-prefill recomputes the full prompt from scratch.
+                            // no longer exist. The next KV edit rebuilds kv_base from this list. Note that the
+                            // drift counters deliberately keep accumulating across the rebase: they bound how
+                            // far the view may drift from a fresh prefill, and they are only reset when the edit
+                            // handler re-prefills the full tail.
                             const llama_tokens & all = input_tokens.get_tokens();
                             slot.prompt.tokens = server_tokens(llama_tokens(all.begin(), all.begin() + n_past), false);
                             slot.kv_base.clear();
                             slot.kv_log.clear();
-                            slot.kv_edits_since_regen = 0;
-                            slot.kv_gen_since_regen   = 0;
                         } else {
                             slot.prompt.tokens.keep_first(n_past);
                         }
