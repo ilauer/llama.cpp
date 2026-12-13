@@ -3502,12 +3502,21 @@ private:
                         send_error(task, "KV edits are not supported while --cache-idle-slots is enabled, restart the server with --no-cache-idle-slots", ERROR_TYPE_NOT_SUPPORTED);
                         break;
                     }
-                    // recurrent/hybrid models compress the whole prefix into a rolling state: a removed
-                    // span cannot be rolled back beyond the last ubatch's snapshots, and the surviving
-                    // suffix's state already absorbed the removed tokens, so in-place edits are unsound
-                    // (seq_rm on the recurrent half can fail, which is fatal in the task loop)
-                    if (llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt)) {
-                        send_error(task, "KV edits are not supported on recurrent/hybrid models", ERROR_TYPE_NOT_SUPPORTED);
+                    // recurrent/hybrid models compress the whole prefix into a rolling state: an in-place
+                    // edit rewinds it to a context checkpoint at or below p0 (PARTIAL_ONLY state is the
+                    // recurrent-only state for non-SWA hybrids) and replays the gap; without enabled
+                    // checkpoints there is no rewind point, so reject (the client falls back to normal
+                    // compaction)
+                    const bool kv_edit_recurrent =
+                        llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt);
+                    if (kv_edit_recurrent && llama_model_n_swa(model_tgt) > 0) {
+                        // SWA hybrids keep sliding-window attention state per position; the PARTIAL_ONLY
+                        // checkpoint would carry it inconsistently, so the rewind is not well-defined
+                        send_error(task, "KV edits are not supported on SWA recurrent/hybrid models", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+                    if (kv_edit_recurrent && params_base.n_ctx_checkpoints <= 0) {
+                        send_error(task, "KV edits on recurrent/hybrid models require --ctx-checkpoints > 0", ERROR_TYPE_NOT_SUPPORTED);
                         break;
                     }
                     // SWA models with a unified KV cache and multiple slots: the repair-window and
@@ -3551,6 +3560,74 @@ private:
                     }
 
                     const int64_t t_start = ggml_time_us();
+
+                    // recurrent/hybrid rewind: restore the rolling state from the newest context
+                    // checkpoint at or below p0 (PARTIAL_ONLY state is the recurrent-only state here),
+                    // then replay the gap [c, p0) so the state advances in view order. After the
+                    // restore the recurrent cell sits at c - 1 < p0, so the seq_rm below only frees
+                    // attention cells and the summary + repair-window steps advance the state exactly
+                    // as a contiguous prefill of the post-edit view would
+                    if (kv_edit_recurrent) {
+                        llama_pos kv_replay_from = -1;
+                        bool restore_failed = false;
+                        for (auto it = slot->prompt.checkpoints.rbegin(); it != slot->prompt.checkpoints.rend(); ++it) {
+                            const auto & ckpt = **it;
+                            if (ckpt.n_tokens > 0 && ckpt.n_tokens <= p0 && !ckpt.data_tgt.empty()) {
+                                if (!ckpt.load_tgt(ctx_tgt, slot->id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+                                    // the rewind may have removed the recurrent cell before failing:
+                                    // clear the slot so the next request re-prefills from scratch
+                                    slot->prompt_clear();
+                                    slot->kv_base.clear();
+                                    slot->kv_log.clear();
+                                    send_error(task, "KV edit failed: unable to restore the recurrent state from the context checkpoint, the slot was cleared and must be re-prefilled", ERROR_TYPE_SERVER);
+                                    restore_failed = true;
+                                    break;
+                                }
+                                kv_replay_from = (llama_pos) ckpt.n_tokens;
+                                break;
+                            }
+                        }
+                        if (restore_failed) {
+                            break;
+                        }
+                        if (kv_replay_from < 0) {
+                            send_error(task, string_format("No context checkpoint at or below position %d; raise --ctx-checkpoints or lower --checkpoint-min-step so a checkpoint covers the edited span", (int) p0), ERROR_TYPE_NOT_SUPPORTED);
+                            break;
+                        }
+
+                        // replay the gap between the checkpoint and the edit span; the attention KV
+                        // of these positions is still cached and is overwritten with identical values
+                        if (kv_replay_from < p0) {
+                            const auto gap = slot->kv_tokens_in(kv_replay_from, p0);
+
+                            common_batch batch(ctx_tgt);
+                            for (const auto & kv : gap) {
+                                batch.add(kv.second, kv.first, slot->id, false);
+                            }
+
+                            const int32_t n_batch = llama_n_batch(ctx_tgt);
+                            int gap_ret = 0;
+                            for (int32_t off = 0; off < batch.size(); off += n_batch) {
+                                const int32_t n = std::min<int32_t>(n_batch, batch.size() - off);
+                                llama_batch_ext * sub = batch.get_sub_batch(off, n);
+                                // the gap positions lag behind the end of the cached prompt; the
+                                // allocator's position-continuity check must be skipped
+                                llama_batch_ext_set_skip_pos_continuity(sub, true);
+                                gap_ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, sub);
+                                if (gap_ret != 0) {
+                                    break;
+                                }
+                            }
+
+                            if (gap_ret != 0) {
+                                slot->prompt_clear();
+                                slot->kv_base.clear();
+                                slot->kv_log.clear();
+                                send_error(task, "KV edit failed: unable to replay the gap after the recurrent-state rewind, the slot was cleared and must be re-prefilled", ERROR_TYPE_SERVER);
+                                break;
+                            }
+                        }
+                    }
 
                     // drift budget: once too many edits or too many generated tokens have accumulated
                     // since the last re-prefill, the surgical KV edits are no longer trustworthy. A true
@@ -4870,6 +4947,20 @@ private:
                             }
                         }
 
+                        // prompts without user-message spans (e.g. plain /completion) would otherwise
+                        // only get checkpoints near the end of the prompt; break at min-step boundaries
+                        // so the checkpoints are spaced regularly - a KV edit needs one at or below the
+                        // start of its edited span
+                        if (do_checkpoint && last_user_pos < 0) {
+                            const auto & checkpoints = slot.prompt.checkpoints;
+                            const bool past = checkpoints.empty()
+                                    ? slot.prompt.n_tokens() >= (int64_t) params_base.checkpoint_min_step
+                                    : slot.prompt.n_tokens() >  checkpoints.back()->n_tokens + (int64_t) params_base.checkpoint_min_step;
+                            if (past) {
+                                break;
+                            }
+                        }
+
                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
                         // create checkpoints that many tokens before the end of the prompt:
                         //  - 4 + n_ubatch
@@ -4922,8 +5013,11 @@ private:
                         slot.init_sampler();
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        // message, we are near the end of the prompt, or the prompt has no
+                        // user-message spans at all (plain /completion): those get the periodic
+                        // min-step checkpoints instead, so a later KV edit can find one at or
+                        // below the start of its edited span
+                        if (!is_user_start && !near_prompt_end && last_user_pos >= 0) {
                             do_checkpoint = false;
                         }
                     }
