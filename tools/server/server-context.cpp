@@ -3504,6 +3504,14 @@ private:
                         send_error(task, "KV edits are not supported on recurrent/hybrid models", ERROR_TYPE_NOT_SUPPORTED);
                         break;
                     }
+                    // SWA models with a unified KV cache and multiple slots: the repair-window and
+                    // drift-repair re-prefills corrupt the sliding-window state when sequences share
+                    // one stream (reproduced on Gemma 3/4; per-slot streams and single-slot serving
+                    // pass), so reject instead of silently returning wrong answers
+                    if (llama_model_n_swa(model_tgt) > 0 && params_base.kv_unified && params_base.n_parallel > 1) {
+                        send_error(task, "KV edits are not supported on SWA models with a unified KV cache and --parallel > 1, restart the server with --parallel 1 or without --kv-unified", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
 
                     const llama_pos p0 = task.kv_edit.p0;
                     const llama_pos p1 = task.kv_edit.p1;
