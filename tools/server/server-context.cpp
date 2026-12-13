@@ -153,6 +153,11 @@ struct server_slot; // forward declaration
 struct server_batch {
     common_batch view; // the rendered sub-batch [off, off + n_tokens), see render()
 
+    // set when a KV-edited slot is resubmitted: its first appended tokens restart at n_past, which does
+    // not continue from the slot's seq_pos_max (the KV below holds summary cells and freed gaps), so the
+    // position-continuity check must be skipped for the materialized sub-batch in decode()
+    bool skip_pos_continuity = false;
+
     struct token {
         int32_t id_slot;
         llama_token token;
@@ -211,6 +216,7 @@ struct server_batch {
         tokens.clear();
         embd.clear();
         view.clear();
+        skip_pos_continuity = false;
         slot_batched      = nullptr;
         alora_scale       = -1.0f;
         alora_disabled_id = 0;
@@ -4499,8 +4505,17 @@ private:
 
                             // an encoder-decoder model processes the prompt again, so its media chunks go to the encoder again
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless() && !is_enc_dec) {
-                                // reuse any previously computed tokens that are common with the new prompt
+                                // reuse any previously computed tokens that are common with the new prompt.
+                                // for KV-edited slots prompt.tokens is still the pre-edit list, and the LCP against it
+                                // is the correct reuse point: the tail beyond it is re-evaluated below, and the edit
+                                // log is dropped after the rebase (see the rebase block)
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
+
+                                if (!slot.kv_log.empty()) {
+                                    // the KV below n_past holds summary cells and freed gaps; the first appended
+                                    // tokens restart at n_past, which does not continue from seq_pos_max
+                                    batch.skip_pos_continuity = true;
+                                }
 
                                 // the children start from the shared prefix, do not go past it
                                 if (slot.task->n_tokens_shared > 0) {
@@ -4522,6 +4537,7 @@ private:
 
                                 const bool can_cache_reuse =
                                     llama_memory_can_shift(llama_get_memory(ctx_tgt)) &&
+                                    slot.kv_log.empty() &&
                                     !slot.prompt.tokens.has_mtmd;
 
                                 if (!can_cache_reuse && n_cache_reuse > 0) {
@@ -4697,7 +4713,25 @@ private:
 
                         metrics.add_prompt_cached(n_past);
 
-                        slot.prompt.tokens.keep_first(n_past);
+                        if (!slot.kv_log.empty()) {
+                            // the slot has been KV-edited: the reused KV corresponds to the input prefix, not to
+                            // the cached pre-edit list (the two diverge at the edited span). Replace the list so
+                            // subsequent resends and generated tokens track the right tokens.
+                            //
+                            // the edit log is dropped here: the summary cells below n_past are now permanent KV
+                            // state that future resends must reuse, and the old suffix beyond n_past is removed
+                            // by the seq_rm below. Keeping the log would make kv_tokens_in() describe cells that
+                            // no longer exist. The next KV edit rebuilds kv_base from this list, and the drift
+                            // budget restarts with it; a true re-prefill recomputes the full prompt from scratch.
+                            const llama_tokens & all = input_tokens.get_tokens();
+                            slot.prompt.tokens = server_tokens(llama_tokens(all.begin(), all.begin() + n_past), false);
+                            slot.kv_base.clear();
+                            slot.kv_log.clear();
+                            slot.kv_edits_since_regen = 0;
+                            slot.kv_gen_since_regen   = 0;
+                        } else {
+                            slot.prompt.tokens.keep_first(n_past);
+                        }
 
                         // this is to signal the client that the request has started processing
                         if (slot.task->params.stream) {
@@ -5066,7 +5100,13 @@ private:
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            // get_sub_batch() clears the flag on the materialized batch; re-apply it for KV-edited
+            // slot resubmits (see server_batch::skip_pos_continuity)
+            llama_batch_ext * sub = batch.view.get();
+            if (batch.skip_pos_continuity) {
+                llama_batch_ext_set_skip_pos_continuity(sub, true);
+            }
+            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, sub);
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
