@@ -944,7 +944,7 @@ struct server_slot {
     // valid boundary; a KV-edit task carries no tokens and is skipped). Falls back to the whole
     // list when no task boundary fits (e.g. a slot restored from the prompt cache).
     size_t prompt_hash_len() const {
-        const llama_tokens & toks = prompt.tokens.get_tokens();
+        const llama_tokens & toks = prompt.tokens.get_tokens_raw();
         for (const server_task * t : { task.get(), task_prev.get() }) {
             if (t && t->n_tokens() > 0 && (size_t) t->n_tokens() <= toks.size()) {
                 return (size_t) t->n_tokens();
@@ -974,7 +974,7 @@ struct server_slot {
             // identifier for the KV this slot holds, so a client that renders the same prompt
             // (and gets the same prompt_hash from a token count) can verify the slot's KV matches
             if (!prompt.tokens.empty()) {
-                const llama_tokens & toks = prompt.tokens.get_tokens();
+                const llama_tokens & toks = prompt.tokens.get_tokens_raw();
                 const size_t n_hash = prompt_hash_len();
                 res["prompt_hash"] = hash_sha256_hex(toks.data(), n_hash * sizeof(llama_token));
             }
@@ -6622,7 +6622,7 @@ void server_routes::init_routes() {
             params.n_predict,
             meta->slot_n_ctx,
             params.spm_infill,
-            tokenized_prompts[0].get_tokens() // TODO: this could maybe be multimodal.
+            tokenized_prompts[0].get_tokens_raw() // TODO: this could maybe be multimodal.
         );
 
         std::vector<raw_buffer> files; // dummy
@@ -7923,7 +7923,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
     // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
     llama_tokens prompt_tokens;
     if (ctx_server.mctx != nullptr) {
-        prompt_tokens = process_mtmd_chat_prompt(ctx_server.mctx, session, files, ctx_server.init_opt, true).get_tokens();
+        prompt_tokens = process_mtmd_chat_prompt(ctx_server.mctx, session, files, ctx_server.init_opt, true).get_tokens_raw();
     } else {
         prompt_tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true);
     }
