@@ -687,6 +687,7 @@ struct server_task_result_kv_edit : server_task_result {
     size_t n_summary_tokens = 0; // KV cells written at positions [p1 - n, p1)
     size_t n_tokens_repaired = 0; // suffix tokens whose KV was recomputed after the edit
     bool reprefilled = false; // whether the drift budget forced a true re-prefill of the slot
+    std::string prompt_hash; // SHA-256 of the slot's prompt.tokens at the time of the edit, so the client can verify the edited KV matches the wire it last sent
     double t_ms = 0.0;
 
     virtual json to_json() override;

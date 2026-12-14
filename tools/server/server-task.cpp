@@ -1736,6 +1736,7 @@ json server_task_result_kv_edit::to_json() {
         { "n_summary_tokens", n_summary_tokens },
         { "n_tokens_repaired", n_tokens_repaired },
         { "reprefilled",      reprefilled      },
+        { "prompt_hash",      prompt_hash      },
         { "t_ms",             t_ms             },
     };
 }

@@ -1103,6 +1103,8 @@ Same as the `/v1/embeddings` endpoint.
 
 This endpoint is enabled by default and can be disabled with `--no-slots`. It can be used to query various per-slot metrics, such as speed, processed tokens, sampling parameters, etc.
 
+Each slot that has a cached prompt also reports `prompt_hash`: SHA-256 (hex) of its cached prompt token list, matching the `prompt_hash` from the token-count endpoints and the `POST /kv/edit` result.
+
 If query param `?fail_on_no_slot=1` is set, this endpoint will respond with status code 503 if there is no available slots.
 
 **Response format**
@@ -1359,6 +1361,7 @@ Not supported (returns 501) on multimodal slots, draft-model slots, slots affect
     "n_summary_tokens": 24,
     "n_tokens_repaired": 512,
     "reprefilled": false,
+    "prompt_hash": "2c624232cdd221771294dfbb620e3815b542aa75cceea978bbe610236597915c",
     "t_ms": 18.4
 }
 ```
@@ -1366,6 +1369,7 @@ Not supported (returns 501) on multimodal slots, draft-model slots, slots affect
 - `n_summary_tokens`: KV cells written at `[p0, p0 + n)`
 - `n_tokens_repaired`: suffix tokens whose KV was recomputed (repair window and/or drift re-prefill)
 - `reprefilled`: whether the drift budget forced a full re-prefill of the post-edit tail
+- `prompt_hash`: SHA-256 (hex) of the slot's cached prompt token list at the time of the edit, so a client can verify the edit acted on the KV of the request it last sent (compare with the `prompt_hash` from the token-count endpoints or `GET /slots`)
 
 ### GET `/kv/stats`: Get KV compaction statistics per slot
 
@@ -1889,12 +1893,15 @@ Each object gives one embedding. This input shape is not part of the OpenAI Embe
 
 Similar to [Response input token counts API](https://developers.openai.com/api/reference/python/resources/responses/subresources/input_tokens/methods/count).
 
+The response also carries `prompt_hash`: SHA-256 (hex) of the rendered prompt's token list, matching the `prompt_hash` reported by `GET /slots` and the `POST /kv/edit` result, so a client can verify which KV state a slot holds.
+
 Example response:
 
 ```json
 {
   "object": "response.input_tokens",
-  "input_tokens": 11
+  "input_tokens": 11,
+  "prompt_hash": "2c624232cdd221771294dfbb620e3815b542aa75cceea978bbe610236597915c"
 }
 ```
 

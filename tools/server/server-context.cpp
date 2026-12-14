@@ -3,6 +3,7 @@
 #include <limits>
 #include <thread>
 #include "base64.hpp"
+#include "hash/hash.h"
 #include "server-chat.h"
 #include "server-common.h"
 #include "server-decision.h"
@@ -936,6 +937,22 @@ struct server_slot {
         common_speculative_print_stats(spec);
     }
 
+    // Number of leading tokens of prompt.tokens that belong to the prompt: generated tokens are
+    // appended to prompt.tokens during decoding, while the token-count endpoints and the
+    // prompt_hash identifier cover exactly the rendered prompt. The last task that carried input
+    // tokens marks the boundary (task outlives completion as task_prev, so idle slots keep a
+    // valid boundary; a KV-edit task carries no tokens and is skipped). Falls back to the whole
+    // list when no task boundary fits (e.g. a slot restored from the prompt cache).
+    size_t prompt_hash_len() const {
+        const llama_tokens & toks = prompt.tokens.get_tokens();
+        for (const server_task * t : { task.get(), task_prev.get() }) {
+            if (t && t->n_tokens() > 0 && (size_t) t->n_tokens() <= toks.size()) {
+                return (size_t) t->n_tokens();
+            }
+        }
+        return toks.size();
+    }
+
     json to_json(bool only_metrics = false) const {
         json res;
 
@@ -953,6 +970,15 @@ struct server_slot {
             res["n_prompt_tokens"]           = (int32_t) prompt.tokens.size();
             res["n_prompt_tokens_processed"] = stats.n_prompt_processed;
             res["n_prompt_tokens_cache"]     = stats.n_prompt_cached;
+
+            // identifier for the KV this slot holds, so a client that renders the same prompt
+            // (and gets the same prompt_hash from a token count) can verify the slot's KV matches
+            if (!prompt.tokens.empty()) {
+                const llama_tokens & toks = prompt.tokens.get_tokens();
+                const size_t n_hash = prompt_hash_len();
+                res["prompt_hash"] = hash_sha256_hex(toks.data(), n_hash * sizeof(llama_token));
+            }
+
             res["params"] = ptask->params.to_json(only_metrics);
             res["next_token"] = json::array({
                 {
@@ -3551,6 +3577,15 @@ private:
 
                     const llama_tokens summary_tokens = common_tokenize(ctx_tgt, task.kv_edit.summary_text, false, true);
 
+                    // hash the slot's token list before the edit: the client compares it with the
+                    // prompt_hash it got for the wire it last sent, to verify the edit acted on the
+                    // KV of that wire (mismatch means a request was processed in between). Hash the
+                    // prompt portion only, same boundary as /slots' prompt_hash.
+                    const llama_tokens & toks_pre = slot->prompt.tokens.get_tokens();
+                    const std::string kv_edit_prompt_hash = hash_sha256_hex(
+                        toks_pre.data(),
+                        slot->prompt_hash_len() * sizeof(llama_token));
+
                     // the summary must fit into the edited span; a span that does not exceed the summary
                     // is not a compaction and would silently duplicate positions
                     if (summary_tokens.size() > (size_t) (p1 - p0)) {
@@ -3784,6 +3819,7 @@ private:
                     res->n_summary_tokens  = summary_tokens.size();
                     res->n_tokens_repaired = n_tokens_repaired;
                     res->reprefilled       = drift_exceeded;
+                    res->prompt_hash       = kv_edit_prompt_hash;
                     res->t_ms              = t_ms;
                     queue_results.send(std::move(res));
                 } break;
@@ -7885,14 +7921,22 @@ std::unique_ptr<server_res_generator> server_routes::handle_count_tokens(const s
     // SRV_DBG("prompt = %s\n", prompt.dump().c_str());
 
     // TODO @ngxson : refactor this code block, move this to server-common and reuse it in other places
-    size_t n_tokens;
+    llama_tokens prompt_tokens;
     if (ctx_server.mctx != nullptr) {
-        n_tokens = process_mtmd_chat_prompt(ctx_server.mctx, session, files, ctx_server.init_opt, true).size();
+        prompt_tokens = process_mtmd_chat_prompt(ctx_server.mctx, session, files, ctx_server.init_opt, true).get_tokens();
     } else {
-        n_tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true).size();
+        prompt_tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true);
     }
+    const size_t n_tokens = prompt_tokens.size();
 
-    json response = {{"input_tokens", static_cast<int64_t>(n_tokens)}};
+    // identifier for the rendered prompt, so a client can match it against the slot's KV state
+    // (/slots and the KV edit result report prompt_hash over the same token list)
+    const std::string prompt_hash = hash_sha256_hex(prompt_tokens.data(), prompt_tokens.size() * sizeof(llama_token));
+
+    json response = {
+        {"input_tokens", static_cast<int64_t>(n_tokens)},
+        {"prompt_hash",  prompt_hash},
+    };
     if (is_oai) {
         response["object"] = "response.input_tokens";
     }
