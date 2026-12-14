@@ -3561,6 +3561,10 @@ private:
 
                     const int64_t t_start = ggml_time_us();
 
+                    // set when there was no checkpoint to rewind to and the sequence had to be
+                    // rebuilt from position 0; the drift path below then re-prefills the whole tail
+                    bool kv_forced_full_tail = false;
+
                     // recurrent/hybrid rewind: restore the rolling state from the newest context
                     // checkpoint at or below p0 (PARTIAL_ONLY state is the recurrent-only state here),
                     // then replay the gap [c, p0) so the state advances in view order. After the
@@ -3584,6 +3588,8 @@ private:
                                     break;
                                 }
                                 kv_replay_from = (llama_pos) ckpt.n_tokens;
+                                SRV_INF("slot %d: rewound recurrent state to the checkpoint at position %d (p0 = %d, pos_min = %d, pos_max = %d)\n",
+                                        id_slot, (int) ckpt.n_tokens, (int) p0, (int) ckpt.pos_min, (int) ckpt.pos_max);
                                 break;
                             }
                         }
@@ -3591,8 +3597,16 @@ private:
                             break;
                         }
                         if (kv_replay_from < 0) {
-                            send_error(task, string_format("No context checkpoint at or below position %d; raise --ctx-checkpoints or lower --checkpoint-min-step so a checkpoint covers the edited span", (int) p0), ERROR_TYPE_NOT_SUPPORTED);
-                            break;
+                            // no checkpoint covers the prefix before the edit span (typical for the
+                            // first edit of a session on a cold slot, where the fill never captured
+                            // the state at the end of the system/tools block): rebuild the sequence
+                            // from position 0 and replay [0, p0) in view order instead. Both the
+                            // attention and the recurrent cells are recreated by the replay, and the
+                            // drift path below re-prefills the whole tail so the view stays exact.
+                            SRV_INF("slot %d: no context checkpoint at or below position %d, rewinding to the start of the prompt\n", id_slot, (int) p0);
+                            slot->mem.seq_rm(slot->id, -1, -1);
+                            kv_replay_from = 0;
+                            kv_forced_full_tail = true;
                         }
 
                         // replay the gap between the checkpoint and the edit span; the attention KV
@@ -3636,6 +3650,7 @@ private:
                     // produce while keeping the slot's token list append-only, so the next resend still
                     // reuses it.
                     const bool drift_exceeded =
+                        kv_forced_full_tail ||
                         (params_base.kv_drift_max_edits  > 0 && slot->kv_edits_since_regen >= (uint64_t) params_base.kv_drift_max_edits) ||
                         (params_base.kv_drift_max_tokens > 0 && slot->kv_gen_since_regen   >= (uint64_t) params_base.kv_drift_max_tokens);
 
@@ -3649,8 +3664,16 @@ private:
                     // remove the KV cells of the edited span; positions of the suffix are left untouched
                     slot->mem.seq_rm(slot->id, p0, p1);
 
-                    // context checkpoints that cover the edited range are now stale
-                    slot->prompt.checkpoints.clear();
+                    // checkpoints above the edited span are stale (their recurrent state was taken
+                    // over tokens that no longer exist in the view); checkpoints at or below p0 only
+                    // cover the unchanged prefix, so keep them and a later edit can still rewind
+                    for (auto it = slot->prompt.checkpoints.begin(); it != slot->prompt.checkpoints.end(); ) {
+                        if ((*it)->n_tokens > (int64_t) p0) {
+                            it = slot->prompt.checkpoints.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
 
                     // mini-prefill: recompute the KV of the summary tokens and write it into the
                     // freed cells at [p1 - n, p1). End-aligning the summary keeps it adjacent to the
@@ -3744,8 +3767,10 @@ private:
                     const double t_ms = (ggml_time_us() - t_start) / 1000.0;
 
                     if (drift_exceeded) {
-                        SRV_INF("slot %d: KV edit [%d, %d) -> %zu summary tokens, drift budget exceeded, re-prefilled the %zu-token tail in %.2f ms\n",
-                                id_slot, (int) p0, (int) p1, summary_tokens.size(), n_tokens_repaired, t_ms);
+                        SRV_INF("slot %d: KV edit [%d, %d) -> %zu summary tokens, %s, re-prefilled the %zu-token tail in %.2f ms\n",
+                                id_slot, (int) p0, (int) p1, summary_tokens.size(),
+                                kv_forced_full_tail ? "rewound to the start of the prompt" : "drift budget exceeded",
+                                n_tokens_repaired, t_ms);
                     } else {
                         SRV_INF("slot %d: KV edit [%d, %d) -> %zu summary tokens, repaired %zu, in %.2f ms\n",
                                 id_slot, (int) p0, (int) p1, summary_tokens.size(), n_tokens_repaired, t_ms);
