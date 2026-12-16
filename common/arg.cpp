@@ -3671,6 +3671,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ENDPOINT_PROPS"));
     add_opt(common_arg(
+        {"--ablation"},
+        string_format("enable experimental runtime ablation endpoints (default: %s)", params.endpoint_ablation ? "enabled" : "disabled"),
+        [](common_params & params) {
+            params.endpoint_ablation = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("LLAMA_ARG_ABLATION"));
+    add_opt(common_arg(
         {"--slots"},
         {"--no-slots"},
         string_format("expose slots monitoring endpoint (default: %s)", params.endpoint_slots ? "enabled" : "disabled"),

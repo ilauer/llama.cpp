@@ -143,6 +143,12 @@ struct server_routes {
     server_http_context::handler_t post_systemone;
     server_http_context::handler_t get_lora_adapters;
     server_http_context::handler_t post_lora_adapters;
+    // runtime ablation, all handlers return 501 unless the server runs with --ablation
+    server_http_context::handler_t get_model_components;
+    server_http_context::handler_t post_refusal_direction_compute;
+    server_http_context::handler_t post_patch_apply;
+    server_http_context::handler_t post_patch_clear;
+    server_http_context::handler_t get_patch_audit;
 
     // to be used in router mode
     json get_model_info() const;
@@ -162,6 +168,9 @@ private:
     std::unique_ptr<server_res_generator> handle_rerank_impl(const server_http_req & req);
     std::unique_ptr<server_res_generator> handle_tts_impl(const server_http_req & req, json body);
     std::unique_ptr<server_res_generator> handle_count_tokens(const server_http_req & req, task_response_type res_type);
+    std::unique_ptr<server_res_generator> handle_ablation(const server_http_req & req, server_task_ablation ablation);
+    std::unique_ptr<server_res_generator> ablation_disabled();
+    std::unique_ptr<server_res_generator> ablation_bad_request(const std::string & message);
 
     // using unique_ptr to allow late initialization of const
     std::unique_ptr<const server_context_meta> meta;

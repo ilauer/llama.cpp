@@ -31,6 +31,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_ERASE,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
+    SERVER_TASK_TYPE_ABLATION,
     SERVER_TASK_TYPE_TTS,
 };
 
@@ -169,6 +170,18 @@ struct task_result_state {
         bool filter_tool_calls = false);
 };
 
+struct server_task_ablation {
+    std::string op;
+    std::string scope;
+    std::string reason;
+    int layer = -1;
+    float depth = -1.0f;
+    std::vector<int> layers;
+    std::vector<std::string> components;
+    std::vector<float> direction;
+    int ttl_requests = 0;
+};
+
 struct server_task {
     int id = -1; // to be filled by server_queue
 
@@ -252,6 +265,9 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale
+
+    // used by SERVER_TASK_TYPE_ABLATION
+    server_task_ablation ablation;
 
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
@@ -694,6 +710,34 @@ struct server_task_result_get_lora : server_task_result {
 
 struct server_task_result_apply_lora : server_task_result {
     virtual json to_json() override;
+};
+
+// used by SERVER_TASK_TYPE_ABLATION
+struct server_task_result_ablation : server_task_result {
+    std::string op;
+    std::string scope;
+    std::string message;
+    bool ok = false;
+    // used when ok == false
+    int http_status = 500;
+    std::string error_type = "server_error";
+    // response body when ok == true
+    json payload = nullptr;
+    // for op = "audit": the audit ring, newest first
+    json audit = json::array();
+
+    virtual json to_json() override {
+        json out = json { { "ok", ok } };
+        out["op"]    = op;
+        out["scope"] = scope;
+        if (!message.empty()) {
+            out["message"] = message;
+        }
+        if (!audit.empty()) {
+            out["audit"] = audit;
+        }
+        return out;
+    }
 };
 
 // used exclusively by router mode

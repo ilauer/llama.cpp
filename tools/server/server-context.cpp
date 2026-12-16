@@ -17,7 +17,9 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "gguf.h"
 #include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
+#include "../../src/llama-mmap.h" // llama_file, used by the ablation direction reader
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -1044,6 +1046,156 @@ static bool add_mtmd_chunk(const server_slot & slot, const mtmd_input_chunk * ch
 }
 
 //
+// runtime ablation helpers
+//
+
+// FNV-1a 64 over the raw bytes of a float vector, used for log-only direction hashes
+static uint64_t ablation_hash_f32(const std::vector<float> & v) {
+    uint64_t h = 1469598103934665603ull;
+    for (float x : v) {
+        const uint8_t * b = reinterpret_cast<const uint8_t *>(&x);
+        for (int i = 0; i < 4; ++i) {
+            h ^= b[i];
+            h *= 1099511628211ull;
+        }
+    }
+    return h;
+}
+
+// identifies the loaded model for the lifetime of the process, derived from llama_model_desc
+static std::string ablation_model_hash(const llama_model * model) {
+    char desc[128] = { 0 };
+    llama_model_desc(model, desc, sizeof(desc));
+    uint64_t h = 1469598103934665603ull;
+    for (const char * p = desc; *p; ++p) {
+        h ^= (uint8_t) *p;
+        h *= 1099511628211ull;
+    }
+    return string_format("%016" PRIx64, h);
+}
+
+// first token of llama_model_desc is the canonical arch name, e.g. "llama"
+static std::string ablation_model_arch(const llama_model * model) {
+    char desc[128] = { 0 };
+    llama_model_desc(model, desc, sizeof(desc));
+    const std::string s(desc);
+    const size_t sp = s.find(' ');
+    return sp == std::string::npos ? s : s.substr(0, sp);
+}
+
+// deterministic linear resize with endpoint alignment
+static std::vector<float> ablation_resize(const std::vector<float> & src, size_t dst) {
+    if (src.empty() || dst == 0) {
+        return {};
+    }
+    if (src.size() == dst) {
+        return src;
+    }
+    if (dst == 1) {
+        return { src.front() };
+    }
+    std::vector<float> out(dst);
+    const double scale = (double)(src.size() - 1) / (double)(dst - 1);
+    for (size_t i = 0; i < dst; ++i) {
+        const double pos = i * scale;
+        const size_t i0 = (size_t) pos;
+        const size_t i1 = std::min(i0 + 1, src.size() - 1);
+        const float t = (float)(pos - i0);
+        out[i] = src[i0] * (1.0f - t) + src[i1] * t;
+    }
+    return out;
+}
+
+static void ablation_normalize(std::vector<float> & v) {
+    float nrm = 0.0f;
+    for (float x : v) {
+        nrm += x * x;
+    }
+    nrm = sqrtf(nrm);
+    if (nrm > 0.0f) {
+        for (float & x : v) {
+            x /= nrm;
+        }
+    }
+}
+
+// parses "alpha=<number>" from the apply reason, default 1
+static float ablation_parse_alpha(const std::string & reason) {
+    const size_t pos = reason.find("alpha=");
+    if (pos == std::string::npos) {
+        return 1.0f;
+    }
+    try {
+        return std::stof(reason.substr(pos + 6));
+    } catch (const std::exception &) {
+        return 1.0f;
+    }
+}
+
+static bool ablation_parse_body(const std::string & body, json & out) {
+    try {
+        out = json::parse(body);
+        return true;
+    } catch (const std::exception &) {
+        return false;
+    }
+}
+
+// reads a 2D tensor from the model GGUF file as f32
+// the loaded tensor may sit in a repack buffer (CPU_REPACK) that cannot return data,
+// so direction derivation reads the file instead of the backend buffers
+static bool ablation_read_tensor_f32(const std::string & path, const std::string & name, std::vector<float> & out, std::string & err) {
+    if (path.empty()) {
+        err = "the model path is not available";
+        return false;
+    }
+
+    gguf_context * ctx = gguf_init_from_file(path.c_str(), { /*.no_alloc =*/ true, /*.ctx =*/ nullptr });
+    if (ctx == nullptr) {
+        err = "failed to open the model file for reading: " + path;
+        return false;
+    }
+
+    const int64_t id = gguf_find_tensor(ctx, name.c_str());
+    if (id < 0) {
+        gguf_free(ctx);
+        err = "tensor '" + name + "' was not found in the model file";
+        return false;
+    }
+
+    const int64_t *    ne      = gguf_get_tensor_ne(ctx, id);
+    const enum ggml_type type = gguf_get_tensor_type(ctx, id);
+    const size_t nelements    = (size_t) ne[0] * (size_t) ne[1];
+    const size_t offs         = gguf_get_data_offset(ctx) + gguf_get_tensor_offset(ctx, id);
+    const size_t nbytes       = ggml_row_size(type, ne[0]) * (size_t) ne[1];
+
+    std::vector<uint8_t> raw(nbytes);
+    {
+        llama_file file(path.c_str(), "rb");
+        file.seek(offs, SEEK_SET);
+        file.read_raw(raw.data(), nbytes);
+    }
+    gguf_free(ctx);
+
+    out.resize(nelements);
+    const ggml_type_traits * traits = ggml_get_type_traits(type);
+    if (type == GGML_TYPE_F32) {
+        memcpy(out.data(), raw.data(), nbytes);
+    } else if (type == GGML_TYPE_F16) {
+        ggml_fp16_to_fp32_row((const ggml_fp16_t *) raw.data(), out.data(), (int64_t) nelements);
+    } else if (type == GGML_TYPE_BF16) {
+        ggml_bf16_to_fp32_row((const ggml_bf16_t *) raw.data(), out.data(), (int64_t) nelements);
+    } else if (traits != nullptr && traits->to_float != nullptr) {
+        traits->to_float(raw.data(), out.data(), nelements);
+    } else {
+        err = "unsupported tensor type for dequantization";
+        return false;
+    }
+
+    return true;
+}
+
+//
 // server_context_impl (private implementation)
 //
 
@@ -1168,13 +1320,278 @@ private:
     std::set<std::string> model_aliases; // additional names for the model
     std::set<std::string> model_tags;    // informational tags
 
+    // runtime ablation state, gated by params_base.endpoint_ablation
+    // all of it is touched only on the server loop thread (task queue and slot processing)
+    bool                              ablation_active       = false;
+    std::string                       ablation_patch_id;
+    std::string                       ablation_reason;
+    std::vector<int>                  ablation_layers;
+    std::vector<std::string>          ablation_components;
+    int                               ablation_ttl          = 0;
+    llama_adapter_lora *              ablation_adapter      = nullptr;
+    // every built adapter is kept alive until destroy(): adapter pointers are used as cache keys
+    // (graph reuse, slot lora comparison, prompt cache matching), so a freed address that a later
+    // adapter reuses would make those comparisons match stale state and read freed tensor memory
+    std::vector<llama_adapter_lora *> ablation_adapters;
+    std::deque<json>                  ablation_audit;        // oldest first, capped at 256
+    uint64_t                          ablation_next_id      = 1;
+
     bool sleeping = false;
 
     int64_t t_last_load_progress_ms = 0;
 
+    //
+    // runtime ablation
+    //
+
+    void ablation_audit_push(json entry) {
+        ablation_audit.push_back(std::move(entry));
+        while (ablation_audit.size() > 256) {
+            ablation_audit.pop_front();
+        }
+    }
+
+    // entry reflects the current ablation_* state, call before resetting it
+    json ablation_audit_entry(const std::string & op, const std::string & patch_id, bool ok) {
+        return json {
+            { "op",           op },
+            { "patch_id",     patch_id },
+            { "reason",       ablation_reason },
+            { "layers",       ablation_layers },
+            { "components",   ablation_components },
+            { "ttl_requests", ablation_ttl },
+            { "ok",           ok },
+        };
+    }
+
+    // removes the ablation adapter from the active lora set, the adapter itself is kept until destroy()
+    void ablation_deactivate(const std::string & op) {
+        auto & loras = params_base.lora_adapters;
+        loras.erase(std::remove_if(loras.begin(), loras.end(),
+                [this](const common_adapter_lora_info & l) { return l.ptr == ablation_adapter; }), loras.end());
+
+        ablation_audit_push(ablation_audit_entry(op, ablation_patch_id, true));
+        SRV_INF("ablation: %s patch %s (reason='%s')\n", op.c_str(), ablation_patch_id.c_str(), ablation_reason.c_str());
+
+        ablation_active        = false;
+        ablation_adapter       = nullptr;
+        ablation_patch_id.clear();
+        ablation_reason.clear();
+        ablation_layers.clear();
+        ablation_components.clear();
+        ablation_ttl = 0;
+    }
+
+    // one generation completion consumes one ttl request, the patch expires at zero
+    void ablation_on_completion() {
+        if (!ablation_active) {
+            return;
+        }
+        if (--ablation_ttl > 0) {
+            return;
+        }
+        SRV_INF("ablation: patch %s expired\n", ablation_patch_id.c_str());
+        ablation_deactivate("auto_expire");
+    }
+
+    // dominant right-singular direction of the layer's attn_output.weight,
+    // a power-iteration estimate of W^T W with a deterministic seed
+    // hybrid models lack attn_output in some layers, so scan outward for the nearest one
+    bool ablation_compute_direction(int layer_in, int & layer_out, std::vector<float> & direction, std::string & err, int & http_status) {
+        const int32_t n_layers = llama_model_n_layer(model_tgt);
+
+        int layer = layer_in;
+        std::string tensor_name;
+        int64_t ne[GGML_MAX_DIMS] = { 0 };
+        enum ggml_type type = GGML_TYPE_F32;
+        for (int off = 0; off < n_layers; ++off) {
+            const int cand = off == 0 ? layer_in : (off % 2 ? layer_in + off / 2 + 1 : layer_in - (off / 2 + 1));
+            if (cand < 0 || cand >= n_layers) {
+                continue;
+            }
+            const std::string name = string_format("blk.%d.attn_output.weight", cand);
+            if (llama_model_get_tensor_shape(model_tgt, name.c_str(), ne, &type)) {
+                layer       = cand;
+                tensor_name = name;
+                break;
+            }
+        }
+
+        if (tensor_name.empty()) {
+            err         = "the model exposes no blk.N.attn_output.weight tensor";
+            http_status = 422;
+            return false;
+        }
+
+        const int64_t n_cols = ne[0];
+        const int64_t n_rows = ne[1];
+        if (n_cols <= 0 || n_rows <= 0) {
+            err         = "tensor '" + tensor_name + "' has an empty dimension";
+            http_status = 500;
+            return false;
+        }
+
+        // read the weights from the model file, the loaded tensor may sit in a repack buffer
+        std::vector<float> w;
+        if (!ablation_read_tensor_f32(params_base.model.path, tensor_name, w, err)) {
+            http_status = 500;
+            return false;
+        }
+        if (w.size() != (size_t) n_cols * n_rows) {
+            err         = "tensor '" + tensor_name + "' has an inconsistent size between the file and the model";
+            http_status = 500;
+            return false;
+        }
+
+        std::vector<float> v(n_cols);
+        uint32_t seed = 1234567u;
+        for (float & x : v) {
+            seed = seed * 1664525u + 1013904223u;
+            x = (float)(int32_t) seed / 2147483648.0f;
+        }
+        ablation_normalize(v);
+
+        std::vector<float> u(n_rows);
+        std::vector<float> v2(n_cols);
+        for (int it = 0; it < 32; ++it) {
+            // u = W v
+            for (int64_t i = 0; i < n_rows; ++i) {
+                const float * row = &w[(size_t) i * n_cols];
+                float s = 0.0f;
+                for (int64_t j = 0; j < n_cols; ++j) {
+                    s += row[j] * v[j];
+                }
+                u[i] = s;
+            }
+            // v2 = W^T u
+            std::fill(v2.begin(), v2.end(), 0.0f);
+            for (int64_t i = 0; i < n_rows; ++i) {
+                const float * row = &w[(size_t) i * n_cols];
+                for (int64_t j = 0; j < n_cols; ++j) {
+                    v2[j] += row[j] * u[i];
+                }
+            }
+            ablation_normalize(v2);
+            // swap, not move: v2 keeps a valid buffer for the next iteration
+            std::swap(v, v2);
+        }
+
+        layer_out = layer;
+        direction = std::move(v);
+        return true;
+    }
+
+    // builds a rank-1 synthetic LoRA adapter in a tmpfile and loads it, the model file is never touched
+    // alpha and the sign are baked into b, so the adapter's scale metadata stays neutral
+    llama_adapter_lora * ablation_build_adapter(const std::vector<int> & layers,
+            const std::vector<std::string> & components,
+            const std::vector<float> & direction, float alpha,
+            std::string & err, int & http_status) {
+        struct lora_tensor {
+            std::string name;
+            int64_t ne0;
+            int64_t ne1;
+            std::vector<float> data;
+        };
+        std::vector<lora_tensor> tensors;
+
+        for (int layer : layers) {
+            for (const std::string & component : components) {
+                std::string base_name;
+                if (component == "attn_output") {
+                    base_name = string_format("blk.%d.attn_output.weight", layer);
+                } else if (component == "ffn_down") {
+                    base_name = string_format("blk.%d.ffn_down.weight", layer);
+                } else {
+                    err         = "unsupported component: " + component;
+                    http_status = 400;
+                    return nullptr;
+                }
+
+                int64_t ne[GGML_MAX_DIMS] = { 0 };
+                enum ggml_type type;
+                if (!llama_model_get_tensor_shape(model_tgt, base_name.c_str(), ne, &type)) {
+                    SRV_WRN("ablation: tensor '%s' not found in base model, skipping\n", base_name.c_str());
+                    continue;
+                }
+
+                // rank-1: a is (ne[0], 1) and b is (1, ne[1]), per the adapter loader's shape rules
+                std::vector<float> a = ablation_resize(direction, (size_t) ne[0]);
+                ablation_normalize(a);
+                std::vector<float> b = ablation_resize(direction, (size_t) ne[1]);
+                ablation_normalize(b);
+                for (float & x : b) {
+                    x = -alpha * x;
+                }
+
+                tensors.push_back({ base_name + ".lora_a", ne[0], 1, std::move(a) });
+                tensors.push_back({ base_name + ".lora_b", 1, ne[1], std::move(b) });
+            }
+        }
+
+        if (tensors.empty()) {
+            err         = "no target tensors found in the model";
+            http_status = 400;
+            return nullptr;
+        }
+
+        gguf_context * gguf = gguf_init_empty();
+        gguf_set_val_str(gguf, "general.type", "adapter");
+        gguf_set_val_str(gguf, "general.architecture", ablation_model_arch(model_tgt).c_str());
+        gguf_set_val_str(gguf, "adapter.type", "lora");
+
+        ggml_context * gctx = ggml_init({
+            /*.mem_size   =*/ tensors.size() * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ nullptr,
+            /*.no_alloc   =*/ true,
+        });
+
+        for (auto & t : tensors) {
+            const int64_t ne[2] = { t.ne0, t.ne1 };
+            ggml_tensor * gt = ggml_new_tensor(gctx, GGML_TYPE_F32, 2, ne);
+            ggml_set_name(gt, t.name.c_str());
+            gguf_add_tensor(gguf, gt);
+            gguf_set_tensor_data(gguf, t.name.c_str(), t.data.data());
+        }
+
+        llama_adapter_lora * adapter = nullptr;
+
+        FILE * file = tmpfile();
+        if (file) {
+            const bool wrote = gguf_write_to_file_ptr(gguf, file, /*only_meta =*/ false);
+            fflush(file);
+            rewind(file);
+            if (wrote) {
+                adapter = llama_adapter_lora_init_from_file_ptr(model_tgt, file);
+            }
+            fclose(file);
+        }
+
+        ggml_free(gctx);
+        gguf_free(gguf);
+
+        if (!adapter) {
+            // the loader logs its own error string, shapes are always resized so they cannot mismatch
+            err         = "failed to load the synthetic ablation adapter, see the server log";
+            http_status = 500;
+            return nullptr;
+        }
+
+        ablation_adapters.push_back(adapter);
+        return adapter;
+    }
+
     void destroy() {
         spec.reset();
         spec_init.reset();
+
+        // free ablation adapters before the model, the adapter holds a back-pointer to it
+        for (auto * adapter : ablation_adapters) {
+            llama_adapter_lora_free(adapter);
+        }
+        ablation_adapters.clear();
+        ablation_adapter = nullptr;
+        ablation_active  = false;
 
         ctx_dft   = nullptr;
         model_dft = nullptr;
@@ -2473,6 +2890,11 @@ private:
         res->generation_params = slot.task->params; // copy the parameters
 
         queue_results.send(std::move(res));
+
+        // one completion consumes one ttl request of the active ablation patch
+        if (slot.task && !slot.task->is_child()) {
+            ablation_on_completion();
+        }
     }
 
     void send_embedding(const server_slot & slot, const common_batch & batch) {
@@ -3419,6 +3841,115 @@ private:
                     params_base.lora_adapters = new_loras;
                     auto res = std::make_unique<server_task_result_apply_lora>();
                     res->id = task.id;
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_ABLATION:
+                {
+                    auto res = std::make_unique<server_task_result_ablation>();
+                    res->id    = task.id;
+                    res->op    = task.ablation.op;
+                    res->scope = task.ablation.scope;
+
+                    const auto & ab = task.ablation;
+
+                    if (ab.op == "components") {
+                        const int32_t n_layers = llama_model_n_layer(model_tgt);
+                        json components = json::array();
+                        for (int32_t i = 0; i < n_layers; ++i) {
+                            components.push_back(json{ { "layer", i } });
+                        }
+                        res->payload = json{ { "n_layers", n_layers }, { "components", components } };
+                        res->ok      = true;
+                    } else if (ab.op == "direction") {
+                        const int32_t n_layers = llama_model_n_layer(model_tgt);
+                        int layer = ab.layer;
+                        if (layer < 0 || layer >= n_layers) {
+                            if (ab.depth >= 0.0f && ab.depth <= 1.0f) {
+                                layer = (int) std::lround(ab.depth * (n_layers - 1));
+                            }
+                        }
+                        if (layer < 0 || layer >= n_layers) {
+                            res->message     = "layer is out of range and no valid depth hint was given";
+                            res->http_status = 400;
+                            res->error_type  = "invalid_request_error";
+                        } else {
+                            std::vector<float> direction;
+                            std::string err;
+                            int http_status = 500;
+                            int layer_out   = layer;
+                            if (!ablation_compute_direction(layer, layer_out, direction, err, http_status)) {
+                                res->message     = err;
+                                res->http_status = http_status;
+                                res->error_type  = http_status == 422 ? "invalid_request_error" : "server_error";
+                            } else {
+                                const std::string model_hash = ablation_model_hash(model_tgt);
+                                SRV_INF("ablation: computed direction for layer %d (requested %d), dim = %zu, hash = %016" PRIx64 ", model_hash = %s\n",
+                                        layer_out, layer, direction.size(), ablation_hash_f32(direction), model_hash.c_str());
+                                res->payload = json{
+                                    { "direction",  direction },
+                                    { "layer",      layer_out },
+                                    { "component",  "attn_output" },
+                                    { "model_hash", model_hash },
+                                };
+                                res->ok = true;
+                            }
+                        }
+                    } else if (ab.op == "apply") {
+                        if (ablation_active) {
+                            res->message     = "a patch is already active, clear it first";
+                            res->http_status = 409;
+                            res->error_type  = "invalid_request_error";
+                        } else {
+                            const float alpha = ablation_parse_alpha(ab.reason);
+                            std::string err;
+                            int http_status = 500;
+                            llama_adapter_lora * adapter = ablation_build_adapter(ab.layers, ab.components, ab.direction, alpha, err, http_status);
+                            if (!adapter) {
+                                res->message     = err;
+                                res->http_status = http_status;
+                                res->error_type  = http_status == 400 ? "invalid_request_error" : "server_error";
+                            } else {
+                                common_adapter_lora_info info;
+                                info.path  = "";
+                                info.scale = 1.0f;
+                                info.ptr   = adapter;
+                                params_base.lora_adapters.push_back(info);
+
+                                ablation_active      = true;
+                                ablation_adapter     = adapter;
+                                ablation_patch_id    = string_format("ablation-%" PRIu64, ablation_next_id++);
+                                ablation_reason      = ab.reason;
+                                ablation_layers      = ab.layers;
+                                ablation_components  = ab.components;
+                                ablation_ttl         = ab.ttl_requests;
+
+                                ablation_audit_push(ablation_audit_entry("apply", ablation_patch_id, true));
+                                SRV_INF("ablation: applied patch %s, reason='%s', layers = %zu, components = %zu, alpha = %g, dir hash = %016" PRIx64 "\n",
+                                        ablation_patch_id.c_str(), ablation_reason.c_str(), ablation_layers.size(), ablation_components.size(),
+                                        (double) alpha, ablation_hash_f32(ab.direction));
+
+                                res->payload = json{ { "patch_id", ablation_patch_id } };
+                                res->ok      = true;
+                            }
+                        }
+                    } else if (ab.op == "clear") {
+                        const int cleared = ablation_active ? 1 : 0;
+                        if (ablation_active) {
+                            ablation_deactivate("clear");
+                        }
+                        res->payload = json{ { "cleared", cleared } };
+                        res->ok      = true;
+                    } else if (ab.op == "audit") {
+                        json entries = json::array();
+                        for (auto it = ablation_audit.rbegin(); it != ablation_audit.rend(); ++it) {
+                            entries.push_back(*it);
+                        }
+                        res->payload = json{ { "entries", entries } };
+                        res->ok      = true;
+                    } else {
+                        res->message = "unknown ablation op: " + ab.op;
+                    }
+
                     queue_results.send(std::move(res));
                 } break;
         }
@@ -6699,6 +7230,177 @@ void server_routes::init_routes() {
         res->ok(result->to_json());
         return res;
     };
+
+    //
+    // runtime ablation routes, all return 501 unless the server runs with --ablation
+    //
+
+    this->get_model_components = [this](const server_http_req & req) {
+        if (!params.endpoint_ablation) {
+            return ablation_disabled();
+        }
+        server_task_ablation ablation;
+        ablation.op = "components";
+        return handle_ablation(req, std::move(ablation));
+    };
+
+    this->post_refusal_direction_compute = [this](const server_http_req & req) {
+        if (!params.endpoint_ablation) {
+            return ablation_disabled();
+        }
+        json body;
+        if (!ablation_parse_body(req.body, body) || !body.is_object()) {
+            return ablation_bad_request("Request body must be a JSON object");
+        }
+        server_task_ablation ablation;
+        ablation.op    = "direction";
+        ablation.layer = body.contains("layer") && body["layer"].is_number() ? body["layer"].get<int>() : -1;
+        ablation.depth = body.contains("depth") && body["depth"].is_number() ? body["depth"].get<float>() : -1.0f;
+        return handle_ablation(req, std::move(ablation));
+    };
+
+    this->post_patch_apply = [this](const server_http_req & req) {
+        if (!params.endpoint_ablation) {
+            return ablation_disabled();
+        }
+        json body;
+        if (!ablation_parse_body(req.body, body) || !body.is_object()) {
+            return ablation_bad_request("Request body must be a JSON object");
+        }
+
+        const json spec = body.contains("spec") ? body["spec"] : json();
+        if (!spec.is_object()) {
+            return ablation_bad_request("\"spec\" must be an object");
+        }
+        if (!spec.contains("layers") || !spec["layers"].is_array() || spec["layers"].empty()) {
+            return ablation_bad_request("\"spec.layers\" must be a non-empty array");
+        }
+        if (!spec.contains("components") || !spec["components"].is_array() || spec["components"].empty()) {
+            return ablation_bad_request("\"spec.components\" must be a non-empty array");
+        }
+        if (!spec.contains("direction") || !spec["direction"].is_array() || spec["direction"].empty()) {
+            return ablation_bad_request("\"spec.direction\" must be a non-empty array");
+        }
+        const std::string scope = body.contains("scope") && body["scope"].is_string() ? body["scope"].get<std::string>() : "";
+        if (scope != "ttl") {
+            return ablation_bad_request("unsupported scope, only \"ttl\" is accepted");
+        }
+        if (!body.contains("ttl_requests") || !body["ttl_requests"].is_number_integer() || body["ttl_requests"].get<int>() < 1) {
+            return ablation_bad_request("\"ttl_requests\" must be an integer >= 1");
+        }
+
+        server_task_ablation ablation;
+        ablation.op           = "apply";
+        ablation.scope        = scope;
+        ablation.reason       = body.contains("reason") && body["reason"].is_string() ? body["reason"].get<std::string>() : "";
+        ablation.ttl_requests = body["ttl_requests"].get<int>();
+        try {
+            for (const auto & v : spec["layers"]) {
+                if (!v.is_number_integer()) {
+                    return ablation_bad_request("\"spec.layers\" must contain only integers");
+                }
+            }
+            for (const auto & v : spec["components"]) {
+                if (!v.is_string()) {
+                    return ablation_bad_request("\"spec.components\" must contain only strings");
+                }
+            }
+            for (const auto & v : spec["direction"]) {
+                if (!v.is_number()) {
+                    return ablation_bad_request("\"spec.direction\" must contain only numbers");
+                }
+            }
+            ablation.layers     = spec["layers"].get<std::vector<int>>();
+            ablation.components = spec["components"].get<std::vector<std::string>>();
+            ablation.direction  = spec["direction"].get<std::vector<float>>();
+        } catch (const std::exception &) {
+            return ablation_bad_request("malformed \"spec\"");
+        }
+
+        return handle_ablation(req, std::move(ablation));
+    };
+
+    this->post_patch_clear = [this](const server_http_req & req) {
+        if (!params.endpoint_ablation) {
+            return ablation_disabled();
+        }
+        json body;
+        if (!ablation_parse_body(req.body, body) || !body.is_object()) {
+            return ablation_bad_request("Request body must be a JSON object");
+        }
+        const std::string scope = body.contains("scope") && body["scope"].is_string() ? body["scope"].get<std::string>() : "";
+        if (scope != "session") {
+            return ablation_bad_request("unsupported scope, only \"session\" is accepted");
+        }
+        server_task_ablation ablation;
+        ablation.op    = "clear";
+        ablation.scope = "session";
+        return handle_ablation(req, std::move(ablation));
+    };
+
+    this->get_patch_audit = [this](const server_http_req & req) {
+        if (!params.endpoint_ablation) {
+            return ablation_disabled();
+        }
+        server_task_ablation ablation;
+        ablation.op = "audit";
+        return handle_ablation(req, std::move(ablation));
+    };
+}
+
+std::unique_ptr<server_res_generator> server_routes::ablation_disabled() {
+    auto res = create_response();
+    res->status = 501;
+    res->data   = safe_json_to_str({
+        { "error", {
+            { "message", "ablation API disabled" },
+            { "type",    "server_error" },
+        } },
+    });
+    return res;
+}
+
+std::unique_ptr<server_res_generator> server_routes::ablation_bad_request(const std::string & message) {
+    auto res = create_response();
+    res->error(format_error_response(message, ERROR_TYPE_INVALID_REQUEST));
+    return res;
+}
+
+std::unique_ptr<server_res_generator> server_routes::handle_ablation(const server_http_req & req, server_task_ablation ablation) {
+    auto res = create_response();
+
+    auto & rd = res->rd;
+    {
+        server_task task(SERVER_TASK_TYPE_ABLATION);
+        task.id = rd.get_new_id();
+        task.ablation = std::move(ablation);
+        rd.post_task(std::move(task));
+    }
+
+    // get the result
+    auto result = rd.next(req.should_stop);
+    if (!result) {
+        // connection was closed
+        GGML_ASSERT(req.should_stop());
+        return res;
+    }
+
+    auto * r = dynamic_cast<server_task_result_ablation *>(result.get());
+    GGML_ASSERT(r != nullptr);
+
+    if (!r->ok) {
+        res->status = r->http_status;
+        res->data   = safe_json_to_str({
+            { "error", {
+                { "message", r->message },
+                { "type",    r->error_type },
+            } },
+        });
+        return res;
+    }
+
+    res->ok(r->payload);
+    return res;
 }
 
 std::unique_ptr<server_res_generator> server_routes::handle_slots_save(const server_http_req & req, int id_slot) {

@@ -238,6 +238,12 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     // LoRA adapters hotswap
     ctx_http.get ("/lora-adapters",            ex_wrapper(routes.get_lora_adapters));
     ctx_http.post("/lora-adapters",            ex_wrapper(routes.post_lora_adapters));
+    // runtime ablation, every handler returns 501 unless the server runs with --ablation
+    ctx_http.get ("/v1/model/components",           ex_wrapper(routes.get_model_components));
+    ctx_http.post("/v1/refusal/direction/compute",  ex_wrapper(routes.post_refusal_direction_compute));
+    ctx_http.post("/v1/patch/apply",                ex_wrapper(routes.post_patch_apply));
+    ctx_http.post("/v1/patch/clear",                ex_wrapper(routes.post_patch_clear));
+    ctx_http.get ("/v1/patch/audit",                ex_wrapper(routes.get_patch_audit));
     // Save & load slots
     ctx_http.get ("/slots",                    ex_wrapper(routes.get_slots));
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
@@ -621,6 +627,11 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.post_responses_tok_oai      = models_routes->proxy_post;
     routes.get_lora_adapters           = models_routes->proxy_get;
     routes.post_lora_adapters          = models_routes->proxy_post;
+    routes.get_model_components        = models_routes->proxy_get;
+    routes.post_refusal_direction_compute = models_routes->proxy_post;
+    routes.post_patch_apply            = models_routes->proxy_post;
+    routes.post_patch_clear            = models_routes->proxy_post;
+    routes.get_patch_audit             = models_routes->proxy_get;
     routes.get_slots                   = models_routes->proxy_get;
     routes.post_slots                  = models_routes->proxy_post;
 

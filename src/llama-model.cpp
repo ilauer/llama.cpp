@@ -4407,3 +4407,48 @@ uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const l
 
     return n_tokens * (uint32_t) tensor->ne[0];
 }
+
+static const ggml_tensor * llama_model_get_tensor_by_name(const llama_model * model, const char * name) {
+    if (name == nullptr) {
+        return nullptr;
+    }
+
+    const auto & it = std::find_if(model->tensors_by_name.begin(), model->tensors_by_name.end(),
+            [&](const std::pair<std::string, ggml_tensor *> & p) { return p.first == name; });
+
+    return it != model->tensors_by_name.end() ? it->second : nullptr;
+}
+
+bool llama_model_get_tensor_shape(const struct llama_model * model, const char * name, int64_t * ne, enum ggml_type * type) {
+    const ggml_tensor * tensor = llama_model_get_tensor_by_name(model, name);
+    if (tensor == nullptr) {
+        return false;
+    }
+
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        ne[i] = tensor->ne[i];
+    }
+
+    if (type != nullptr) {
+        *type = tensor->type;
+    }
+
+    return true;
+}
+
+size_t llama_model_get_tensor_rows_f32(const struct llama_model * model, const char * name, int64_t row0, int64_t n_rows, float * out) {
+    const ggml_tensor * tensor = llama_model_get_tensor_by_name(model, name);
+    if (tensor == nullptr || row0 < 0 || n_rows < 0 || row0 + n_rows > tensor->ne[1]) {
+        return 0;
+    }
+
+    const size_t nelements = (size_t) n_rows * tensor->ne[0];
+
+    if (out == nullptr) {
+        return nelements;
+    }
+
+    llama_tensor_rows_to_f32(tensor, row0, n_rows, out);
+
+    return nelements;
+}

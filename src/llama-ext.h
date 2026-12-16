@@ -184,6 +184,16 @@ LLAMA_API uint32_t llama_model_get_tok_embd(const struct llama_model * model, fl
 // returns the number of elements written or 0 on error
 LLAMA_API uint32_t llama_model_get_tok_embd_rows(const struct llama_model * model, const llama_token * tokens, uint32_t n_tokens, float * out);
 
+// shape of a tensor by name: ne[] filled up to GGML_MAX_DIMS, type filled
+// returns false if the tensor does not exist
+LLAMA_API bool llama_model_get_tensor_shape(const struct llama_model * model, const char * name, int64_t * ne, enum ggml_type * type);
+
+// read rows [row0, row0 + n_rows) of a tensor as F32, row-major (n_rows * ne[0] elements)
+// returns the number of elements written or 0 on error
+// if out is nullptr, returns the number of elements that would be written
+// note: tensors in repack buffers (CPU_REPACK) hold repacked data that cannot be read back, do not use this on them
+LLAMA_API size_t llama_model_get_tensor_rows_f32(const struct llama_model * model, const char * name, int64_t row0, int64_t n_rows, float * out);
+
 // realtime models: number of tokens the output lags behind the audio input, used by mtmd; 0 if not applicable
 LLAMA_API uint32_t llama_model_n_tokens_delay(const struct llama_model * model);
 
